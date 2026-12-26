@@ -105,6 +105,8 @@ const net = require('net')
 const { pathfinder, Movements, goals } = require('mineflayer-pathfinder')
 const { Vec3 } = require('vec3')
 
+process.on('uncaughtException', (e) => { try { console.log('[系统] 捕获异常不退出:', e.message) } catch {} })
+process.on('unhandledRejection', (e) => { try { console.log('[系统] 捕获拒绝不退出:', e?.message || e) } catch {} })
 let reconnectDelay = 5000
 let lastAiAt = 0
 let currentBot = null
@@ -795,7 +797,7 @@ async function agentLoop(bot, from, text) {
         log(C.blue + '[回复] ' + reply + C.reset)
         sayChat(bot, reply)
         // self-prompter（Mindcraft 吸收）：长任务没确认完成就结束，自动续跑
-        if (taskLike && selfResumeCount < 5 && !/完成|做完|失败|卡住|等你|停下/.test(reply)) {
+        if (taskLike && selfResumeCount < 5 && !/完成|做完|失败|卡住|等你|停下|记住了|记下了|记进/.test(reply)) {
           selfResumeCount++
           log('[自主] 任务未确认完成，自动续跑第' + selfResumeCount + '次')
           setTimeout(() => { if (!agentRunning) agentLoop(bot, from, '[续跑] 继续完成刚才的任务：' + currentTask) }, 1500)
@@ -957,7 +959,8 @@ function start() {
 
   bot.once('spawn', () => {
     reconnectDelay = 5000
-    bot.pathfinder.setMovements(new Movements(bot))
+    const mv = new Movements(bot); mv.canDig = false // 防传送后区块未加载时 pathfinder digTime 空指针崩溃
+    bot.pathfinder.setMovements(mv)
     { const p = bot.entity.position; log(C.blue + '进入世界成功，坐标 (' + Math.floor(p.x) + ', ' + Math.floor(p.y) + ', ' + Math.floor(p.z) + ')' + C.reset) }
     if (pendingCommand) { const c = pendingCommand; pendingCommand = ''; setTimeout(() => bot.chat('/' + c), 1000) }
     else if (cfg.loginPassword && !handleDialog.seen) setTimeout(() => bot.chat('/login ' + cfg.loginPassword), 1500)
