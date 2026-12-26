@@ -54,6 +54,65 @@ async function aiReply(bot, from, text) {
   } catch (e) { console.error('AI 调用失败:', e.message) }
 }
 
+// ---- Dialog 登录对话框处理（1.21.6+ 官方对话框，AuthMeUI 类插件）----
+// 服务器发 show_dialog，客户端点按钮回 custom_click_action，payload 带输入框的值
+function unwrap(n) { // prismarine-nbt 的 {type,value} 结构转普通 JS 值
+  if (n === null || typeof n !== 'object') return n
+  if (Array.isArray(n)) return n.map(unwrap)
+  if ('type' in n && 'value' in n) {
+    if (n.type === 'compound') { const o = {}; for (const k in n.value) o[k] = unwrap(n.value[k]); return o }
+    if (n.type === 'list') return n.value.value.map(unwrap)
+    return n.value
+  }
+  const o = {}; for (const k in n) o[k] = unwrap(n[k]); return o
+}
+function textOf(t) {
+  if (!t) return ''
+  if (typeof t === 'string') return t
+  return (t.text || '') + (Array.isArray(t.extra) ? t.extra.map(textOf).join('') : '')
+}
+let pendingCommand = ''
+function handleDialog(bot, raw) {
+  try {
+    const d = unwrap(raw?.data ?? raw)
+    const inputs = Array.isArray(d.inputs) ? d.inputs : []
+    const values = {}
+    for (const inp of inputs) {
+      if (!inp.key) continue
+      const label = textOf(inp.label)
+      if (inp.type === 'minecraft:boolean' || inp.type === 'boolean') values[inp.key] = true // 同意条款勾选
+      else if (/密码|password/i.test(label + inp.key)) values[inp.key] = cfg.loginPassword
+      else values[inp.key] = inp.initial ?? ''
+    }
+    let actions = []
+    if (Array.isArray(d.actions)) actions = d.actions
+    else if (d.yes) actions = [d.yes, d.no].filter(Boolean)
+    else if (d.action) actions = [d.action]
+    const pick = actions.find(a => /登录|注册|确认|同意|login|register|submit/i.test(textOf(a.label)))
+      || actions.find(a => !/取消|关闭|cancel|close/i.test(textOf(a.label)))
+    console.log('收到对话框:', textOf(d.title), '| 输入框:', inputs.map(i => i.key).join(','),
+      '| 按钮:', actions.map(a => textOf(a.label)).join(','))
+    if (!pick?.action) { console.log('对话框无可点按钮，等待服务器处理'); return }
+    const act = pick.action
+    if (/run_command/.test(act.type || '')) {
+      let cmd = act.template || act.command || ''
+      for (const k in values) cmd = cmd.split('$(' + k + ')').join(String(values[k]))
+      pendingCommand = cmd.replace(/^\//, '')
+      console.log('对话框将执行命令（进服后发送）:', pendingCommand.replace(cfg.loginPassword, '***'))
+      if (bot.entity) { bot.chat('/' + pendingCommand); pendingCommand = '' }
+    } else { // dynamic/custom 或 custom：回 custom_click_action
+      const payload = { type: 'compound', name: '', value: {} }
+      for (const k in values) {
+        payload.value[k] = typeof values[k] === 'boolean'
+          ? { type: 'byte', value: values[k] ? 1 : 0 }
+          : { type: 'string', value: String(values[k]) }
+      }
+      bot._client.write('custom_click_action', { id: act.id, nbt: payload })
+      console.log('已回对话框按钮:', textOf(pick.label), act.id)
+    }
+  } catch (e) { console.error('对话框处理失败:', e.message) }
+}
+
 function start() {
   console.log(`连接 ${cfg.host}:${cfg.port} 用户名=${cfg.username} auth=${cfg.auth}`)
   const bot = mineflayer.createBot({
@@ -61,10 +120,17 @@ function start() {
     auth: cfg.auth, version: cfg.version
   })
 
+  bot._client.on('show_dialog', (p) => handleDialog(bot, p.dialog))
+  bot._client.on('code_of_conduct', () => { // 26.1+ 行为准则确认
+    console.log('收到行为准则，自动接受')
+    try { bot._client.write('accept_code_of_conduct', {}) } catch (e) { console.error(e.message) }
+  })
+
   bot.once('spawn', () => {
     reconnectDelay = 5000
     console.log('已进服，位置', bot.entity.position.toString())
-    if (cfg.loginPassword) setTimeout(() => bot.chat('/login ' + cfg.loginPassword), 1500)
+    if (pendingCommand) { const c = pendingCommand; pendingCommand = ''; setTimeout(() => bot.chat('/' + c), 1000) }
+    else if (cfg.loginPassword) setTimeout(() => bot.chat('/login ' + cfg.loginPassword), 1500)
     // 防踢挂机：每 50 秒轻微转头+小跳（多数服够用；规则不允许挂机就删掉这段）
     bot._afk = setInterval(() => {
       if (!bot.entity) return
