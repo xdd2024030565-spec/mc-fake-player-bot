@@ -30,7 +30,12 @@ function statusLine() {
 }
 function drawStatus() {
   if (!process.stdout.isTTY) return
-  process.stdout.write('\r\x1b[2K' + statusLine())
+  let line = statusLine()
+  const cols = process.stdout.columns || 80
+  // 按显示宽度截断（中文占2格），超宽会换行导致无限刷新
+  let w = 0, out = ''
+  for (const ch of line.replace(/\x1b\[[0-9;]*m/g, '')) { const cw = /[\u1100-\u9fff\uff00-\uff60]/.test(ch) ? 2 : 1; if (w + cw > cols - 2) break; w += cw; out += ch }
+  process.stdout.write('\r\x1b[2K' + out)
 }
 function log(...args) {
   const text = util.format(...args)
@@ -835,6 +840,7 @@ function stopAll(bot) {
   msgQueue.length = 0
   currentTask = ''; selfResumeCount = 99 // 动作管理器：主人喊停，取消续跑
   agentRunning = false
+  queueRunning = false // 停止后队列解锁，新消息不再误判排队
   toolStartedAt = 0
   setStatus('')
   try { bot.pathfinder.setGoal(null); bot.clearControlStates() } catch {}
