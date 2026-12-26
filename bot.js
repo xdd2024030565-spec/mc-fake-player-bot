@@ -470,25 +470,37 @@ const tools = {
     if (!ids.length) throw new Error('没有叫 ' + a.block + ' 的方块')
     let done = 0
     if (agentRunning) setStatus('挖矿 0/' + count + ' ' + a.block)
-    for (let i = 0; i < count; i++) {
-      const found = bot.findBlock({ matching: ids, maxDistance: 48 })
-      if (!found) break
-      await gotoNear(bot, found.position, 3).catch(() => {})
-      const block = bot.blockAt(found.position)
-      if (block && bot.canDigBlock(block)) { await equipBestTool(bot, block); await bot.dig(block); done++; if (agentRunning) setStatus('挖矿 ' + done + '/' + count + ' ' + a.block) }
+    // 失败黑名单（吸收 minecraft-agent-swarm 的 immobile-watchdog 教训：卡在同一
+    // 目标上反复重试是最常见的长任务死法）：够不着/挖不动的方块记下来换下一个，
+    // 不再对同一块不可达的矿每轮白等 20s 寻路超时、循环 count 次才返回。
+    const dead = new Set(); let fails = 0
+    const keyOf = p => p.x + ',' + p.y + ',' + p.z
+    for (let i = 0; i < count && fails < 5; i++) {
+      const spots = bot.findBlocks({ matching: ids, maxDistance: 48, count: 16 })
+      const spot = spots.find(p => !dead.has(keyOf(p)))
+      if (!spot) break
+      await gotoNear(bot, spot, 3).catch(() => {})
+      const block = bot.blockAt(spot)
+      if (block && bot.canDigBlock(block)) {
+        try { await equipBestTool(bot, block); await bot.dig(block); done++; fails = 0; if (agentRunning) setStatus('挖矿 ' + done + '/' + count + ' ' + a.block) }
+        catch { dead.add(keyOf(spot)); fails++; i-- } // 挖失败不占名额，换一块
+      } else { dead.add(keyOf(spot)); fails++; i-- } // 够不着不占名额，换一块
     }
-    if (!done) throw new Error('附近48格内没找到可挖的 ' + a.block)
-    return '挖了 ' + done + ' 个 ' + a.block
+    if (!done) throw new Error('附近48格内没找到可挖的 ' + a.block + (dead.size ? '（试了 ' + dead.size + ' 处都够不着/挖不动，可能被堵或在悬崖/水下，换个位置再试）' : ''))
+    return '挖了 ' + done + ' 个 ' + a.block + (done < count && dead.size ? '（另有 ' + dead.size + ' 处够不着已跳过）' : '')
   },
   async collect_items(bot) {
-    let n = 0
+    // 同 mine 的失败黑名单：够不着的掉落物（坑里/水下/墙后）只试一次就跳过，
+    // 不再对同一件每轮白等 20s 寻路超时；没真走到跟前不算捡到。
+    let n = 0; const tried = new Set()
     for (let i = 0; i < 20; i++) {
-      const drop = Object.values(bot.entities).find(e => e && e.name === 'item' && e.position && e.position.distanceTo(bot.entity.position) <= 16)
+      const drop = Object.values(bot.entities).find(e => e && e.name === 'item' && e.position && !tried.has(e.id) && e.position.distanceTo(bot.entity.position) <= 16)
       if (!drop) break
+      tried.add(drop.id)
       await gotoNear(bot, drop.position, 0).catch(() => {})
-      n++
+      if (bot.entity.position.distanceTo(drop.position) <= 2) n++
     }
-    return n ? '捡了附近 ' + n + ' 处掉落物' : '附近没有掉落物'
+    return n ? '捡了附近 ' + n + ' 处掉落物' : (tried.size ? '附近掉落物都够不着（可能在坑里/水下/墙后），已跳过' : '附近没有掉落物')
   },
   async craft(bot, a) {
     const item = bot.registry.itemsByName[a.item]
