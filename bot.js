@@ -749,6 +749,8 @@ async function agentLoop(bot, from, text) {
     await compressIfNeeded()
     let toolsUsed = 0, nudges = 0, formatRetries = 0, emptyRetries = 0, reportNudges = 0
     let lastToolFailed = false, lastFailure = '', lastToolSig = '', failStreak = 0
+    const stallSeen = new Map() // 停滞指纹计数（吸收 MemorySmith Replan Governor）：动作+世界状态都没变=原地打转
+    const stateFp = () => { try { const p = bot.entity.position; const inv = bot.inventory.items().map(i => i.name + ':' + i.count).sort().join(','); return [p.x.toFixed(0), p.y.toFixed(0), p.z.toFixed(0), Math.round(bot.health || 0), Math.round(bot.food || 0), inv].join('|') } catch { return '' } }
     const taskLike = /去|来|挖|砍|做|点|开|关|发|送|给|找|打|吃|睡|放|建|合成|收集|杀|tp|传送|跟|停|查|报告|设置|使用|记住|忘掉/.test(text)
     for (let step = 0; ; step++) { // 无轮数限制，做到完成或主人喊停
       if (token !== taskToken) { log('[AI] 任务被中断'); setStatus(''); return }
@@ -819,10 +821,23 @@ async function agentLoop(bot, from, text) {
       const sig = out.tool + JSON.stringify(out.args || {})
       failStreak = lastToolFailed && sig === lastToolSig ? failStreak + 1 : (lastToolFailed ? 1 : 0)
       lastToolSig = sig
+      // 停滞守卫：成功但世界状态（位置/血量/背包）没变地重复同一动作，同样是死循环（如反复 goto 同一点、collect 无掉落）
+      const stallKey = sig + '@' + stateFp()
+      const stallCount = (stallSeen.get(stallKey) || 0) + 1
+      stallSeen.set(stallKey, stallCount)
+      if (stallSeen.size > 200) stallSeen.clear()
       toolStartedAt = 0
       log(C.green + '[工具结果] ' + result + C.reset)
       history.push({ role: 'assistant', content: '调用工具 ' + out.tool + ' ' + JSON.stringify(out.args || {}) })
-      history.push({ role: 'user', content: '[工具结果] ' + result + (failStreak >= 3 ? '\n[系统] 同一操作已连败 ' + failStreak + ' 次，禁止原样重试：换工具/换参数/先感知确认，做不到就汇报卡点。' : '') })
+      if (stallCount >= 5) { // 警告后仍原地打转：主动停下汇报，不无限烧 API（ollaCraft 步数上限思路）
+        const reply = '我卡住了：同一动作重复了 ' + stallCount + ' 次但位置和背包都没变化（' + out.tool + '），先停下避免死循环，你看看要不要换个方法。'
+        history.push({ role: 'assistant', content: reply })
+        log(C.blue + '[回复] ' + reply + C.reset)
+        sayChat(bot, reply)
+        currentTask = ''
+        return
+      }
+      history.push({ role: 'user', content: '[工具结果] ' + result + (failStreak >= 3 ? '\n[系统] 同一操作已连败 ' + failStreak + ' 次，禁止原样重试：换工具/换参数/先感知确认，做不到就汇报卡点。' : '') + (stallCount >= 3 ? '\n[系统] 你已在世界状态不变的情况下重复同一动作 ' + stallCount + ' 次，属于原地打转：立刻换工具/换目标/先感知，做不到就汇报卡点，不要再重复。' : '') })
       await compressIfNeeded()
     }
     log(C.blue + '[回复] 这事有点复杂，我先做到这，你看看还差啥' + C.reset)
