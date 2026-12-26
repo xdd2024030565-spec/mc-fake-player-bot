@@ -518,7 +518,12 @@ const tools = {
     return '吃了 ' + it.name + '，饥饿 ' + bot.food + '/20'
   },
   async attack_nearest(bot) {
-    const target = nearestHostile(bot, 24)
+    let target = nearestHostile(bot, 24)
+    if (target && target.name === 'creeper') { // 跳过苦力怕打别的怪；只有苦力怕就拒绝近战
+      const others = Object.values(bot.entities).filter(e => e && e.position && e.name !== 'creeper' && HOSTILES.has(e.name) && e.position.distanceTo(bot.entity.position) <= 24)
+      target = others.sort((a, b) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))[0] || null
+      if (!target) throw new Error('附近只有苦力怕，近战会引爆；建议用 flee 退开，不要 attack_nearest')
+    }
     if (!target) throw new Error('附近24格没有敌对生物')
     const weapon = bot.inventory.items().find(i => /sword|axe/.test(i.name))
     if (weapon) await bot.equip(weapon, 'hand').catch(() => {})
@@ -796,6 +801,24 @@ function parseModelOutput(raw) {
   // 4) 纯聊天文本
   return { reply: text, done: true }
 }
+
+// 生存反射（吸收 minecraft-for-astra 的 reflex + Cairn 确定性生存层）：
+// LLM 一步要几秒，苦力怕/低血等不起。长任务每步之间先做确定性检查，不打断正在执行的工具：
+// 苦力怕贴近只退开绝不近战（旧逻辑会走过去砍它引爆）；血<=6 或饥饿<=6 先吃再继续，
+// 否则长任务中 auto 吃饭被 agentRunning 挡住，血回不上来直到死。返回说明喂回历史让模型知情。
+async function survivalReflex(bot) {
+  try {
+    if (!bot.entity) return ''
+    const creeper = Object.values(bot.entities).find(e => e && e.name === 'creeper' && e.position && e.position.distanceTo(bot.entity.position) <= 6)
+    if (creeper) { log('[自主] 苦力怕贴近，退开不近战'); await tools.flee(bot).catch(() => {}); return '苦力怕贴近已退开，' }
+    if ((bot.health <= 6 && bot.food < 18) || bot.food <= 6) {
+      const r = await tools.eat(bot).catch(() => '')
+      if (r) { log('[自主] 低血/低饥饿先吃: ' + r); return r + '，' }
+    }
+  } catch {}
+  return ''
+}
+
 async function agentLoop(bot, from, text) {
   if (!cfg.aiKey || !cfg.aiBase) { sayChat(bot, '没配 AI，只能用 !goto !come !follow !mine !stop !status'); return }
   const token = taskToken
@@ -820,6 +843,9 @@ async function agentLoop(bot, from, text) {
     const stateFp = () => { try { const p = bot.entity.position; const inv = bot.inventory.items().map(i => i.name + ':' + i.count).sort().join(','); return [p.x.toFixed(0), p.y.toFixed(0), p.z.toFixed(0), Math.round(bot.health || 0), Math.round(bot.food || 0), inv].join('|') } catch { return '' } }
     if (taskLike && !text.startsWith('[续跑]')) saveCheckpoint('任务开始')
     for (let step = 0; ; step++) { // 无轮数限制，做到完成或主人喊停
+      if (token !== taskToken) { log('[AI] 任务被中断'); setStatus(''); return }
+      const reflex = await survivalReflex(bot)
+      if (reflex) history.push({ role: 'user', content: '[系统] 生存反射：' + reflex + '继续原任务。' })
       if (token !== taskToken) { log('[AI] 任务被中断'); setStatus(''); return }
       const messages = [
         { role: 'system', content: systemPrompt() },
@@ -1100,7 +1126,8 @@ function start() {
         const inLava = bot.blockAt(bot.entity.position)?.name === 'lava'
         if (inLava && !agentRunning) { log('[自主] 在熔岩里，逃生'); await tools.move_away(bot, { distance: 12 }).catch(() => {}) }
         const attacker = nearestHostile(bot, 4)
-        if (attacker && bot.health < 16 && !agentRunning) await tools.attack_nearest(bot).catch(() => {})
+        if (attacker && attacker.name === 'creeper' && !agentRunning) await tools.flee(bot).catch(() => {}) // 苦力怕不近战
+        else if (attacker && bot.health < 16 && !agentRunning) await tools.attack_nearest(bot).catch(() => {})
         // unstuck：寻路中位置长时间不变则跳跃脱困
         if (agentRunning && bot.pathfinder?.goal) {
           const pos = bot.entity.position
