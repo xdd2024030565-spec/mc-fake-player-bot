@@ -141,13 +141,43 @@ try { const m = JSON.parse(fs.readFileSync(memPath, 'utf8')); longFacts = m.fact
 function saveFacts() { try { fs.writeFileSync(memPath, JSON.stringify({ facts: longFacts, summary: typeof summary !== 'undefined' ? summary : savedSummary, history: (typeof history !== 'undefined' ? history : savedHistory).slice(-30), checkpoint: taskCheckpoint }, null, 2)) } catch (e) { log('记忆保存失败:', e.message) } }
 // 任务检查点（吸收 CaYa TaskQueue 被打断后重新入队 + ADAM checkpoint）：长任务每步落盘，
 // 断线/重启后凭检查点自动续跑，不再一断线就把任务丢了。完成/喊停/卡死停下时清除。
+let taskGoal = null // 当前任务的可验收目标（见 parseGoal），随检查点落盘，续跑不丢基准
 function saveCheckpoint(last) {
   if (!currentTask) return
   const resumes = (taskCheckpoint && taskCheckpoint.task === currentTask) ? (taskCheckpoint.resumes || 0) : 0
-  taskCheckpoint = { task: currentTask, last: String(last || '').slice(0, 200), at: Date.now(), resumes }
+  taskCheckpoint = { task: currentTask, last: String(last || '').slice(0, 200), at: Date.now(), resumes, goal: taskGoal }
   saveFacts()
 }
-function clearCheckpoint() { if (taskCheckpoint) { taskCheckpoint = null; saveFacts() } }
+function clearCheckpoint() { taskGoal = null; if (taskCheckpoint) { taskCheckpoint = null; saveFacts() } }
+// 完成验收（吸收 mc_aiplayer 的 typed postcondition）：任务结束≠任务成功。
+// 能量化的收集/合成任务（砍20个原木、挖10个铁矿…）在开始时记背包基准，
+// 模型宣称完成时按背包实际增量验收，不够就回喂真实进度续做，最多重规划 3 次。
+const GOAL_ITEMS = [
+  [/原木|木头/, '_log$'], [/木板/, '_planks$'], [/圆石/, '^cobblestone$'], [/石头/, '^stone$'],
+  [/铁锭/, '^iron_ingot$'], [/粗铁|铁矿石|铁矿/, '^(raw_iron|iron_ore|deepslate_iron_ore)$'],
+  [/钻石/, '^diamond$'], [/煤炭|煤块/, '^(coal|coal_block)$'], [/火把/, '^torch$'],
+  [/沙子/, '^sand$'], [/泥土/, '^dirt$'], [/小麦/, '^wheat$'], [/面包/, '^bread$'],
+  [/木棍/, '^stick$'], [/金锭/, '^gold_ingot$'], [/红石/, '^redstone$'], [/玻璃/, '^glass$'],
+  [/羊毛/, '_wool$'], [/皮革/, '^leather$'], [/骨头/, '^bone$'], [/线/, '^string$']
+]
+function parseGoal(text) {
+  if (!/砍|挖|收集|采|合成|烧|弄|搞|打|做|刷/.test(text || '')) return null
+  const hit = GOAL_ITEMS.find(([re]) => re.test(text))
+  if (!hit) return null
+  let target = 0
+  const dm = text.match(/(\d+)\s*(组|个|块|根|份)?/)
+  if (dm) target = +dm[1] * (dm[2] === '组' ? 64 : 1)
+  else {
+    const cn = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 }
+    const cm = text.match(/([一二两三四五六七八九])?十([一二两三四五六七八九])?|([一二两三四五六七八九])\s*(组|个|块|根|份)/)
+    if (cm) target = cm[3] ? cn[cm[3]] * (cm[4] === '组' ? 64 : 1) : (cm[1] ? cn[cm[1]] : 1) * 10 + (cm[2] ? cn[cm[2]] : 0)
+  }
+  if (!target || target > 4096) return null
+  return { label: text.match(hit[0])[0], pat: hit[1], target, baseline: null }
+}
+function countGoal(bot, goal) {
+  try { const re = new RegExp(goal.pat); return bot.inventory.items().filter(i => re.test(i.name)).reduce((s, i) => s + i.count, 0) } catch { return 0 }
+}
 
 // ---- 对话历史 + 上下文压缩 ----
 let history = savedHistory.filter(h => !/调用工具|<tool_call>|DSML|invoke name=/.test(h.content || '')) // 重启恢复，过滤工具残片防模仿
@@ -777,7 +807,14 @@ async function agentLoop(bot, from, text) {
   try {
     await modelReady
     await compressIfNeeded()
-    let toolsUsed = 0, nudges = 0, formatRetries = 0, emptyRetries = 0, reportNudges = 0
+    let toolsUsed = 0, nudges = 0, formatRetries = 0, emptyRetries = 0, reportNudges = 0, postReplans = 0
+    // 验收目标：新任务现记背包基准；续跑从检查点恢复基准，避免把旧库存算成新进度
+    if (taskLike) {
+      if (!text.startsWith('[续跑]')) { taskGoal = parseGoal(text); if (taskGoal) taskGoal.baseline = countGoal(bot, taskGoal) }
+      else if (!taskGoal && taskCheckpoint && taskCheckpoint.goal) taskGoal = taskCheckpoint.goal
+      if (taskGoal && taskGoal.baseline == null) taskGoal.baseline = countGoal(bot, taskGoal)
+      if (taskGoal) log('[验收] 目标：新增 ' + taskGoal.target + ' 个「' + taskGoal.label + '」（基准库存 ' + taskGoal.baseline + '），完成时按背包验收')
+    }
     let lastToolFailed = false, lastFailure = '', lastToolSig = '', failStreak = 0
     const stallSeen = new Map() // 停滞指纹计数（吸收 MemorySmith Replan Governor）：动作+世界状态都没变=原地打转
     const stateFp = () => { try { const p = bot.entity.position; const inv = bot.inventory.items().map(i => i.name + ':' + i.count).sort().join(','); return [p.x.toFixed(0), p.y.toFixed(0), p.z.toFixed(0), Math.round(bot.health || 0), Math.round(bot.food || 0), inv].join('|') } catch { return '' } }
@@ -813,6 +850,17 @@ async function agentLoop(bot, from, text) {
       if (out.reply !== undefined || out.done || !out.tool) {
         if (taskLike && toolsUsed === 0 && nudges < 2) { nudges++; history.push({ role: 'user', content: '[系统] 这是任务，不要只回复，立刻调用工具执行，完成后才 done。' }); continue }
         if (taskLike && toolsUsed > 0 && nudges < 3 && !/完成|做完|砍完|挖完|到了|停下等待|等你|失败|卡住|没找到|找不到/.test(String(out.reply || ''))) { nudges++; history.push({ role: 'user', content: '[系统] 任务还没确认完成，不要结束。继续调用工具做下一步，全部做完再汇报 done。' }); continue }
+        // postcondition 验收：模型说完成不算数，背包增量够数才放行；不够回喂真实进度续做（最多 3 次重规划）
+        if (taskLike && taskGoal && toolsUsed > 0 && postReplans < 3 && !/失败|卡住|没找到|找不到|做不到|等你/.test(String(out.reply || ''))) {
+          const got = countGoal(bot, taskGoal) - taskGoal.baseline
+          if (got < taskGoal.target) {
+            postReplans++
+            log('[验收] 未达标：' + taskGoal.label + ' 已新增 ' + got + '/' + taskGoal.target + '，续做（重规划 ' + postReplans + '/3）')
+            history.push({ role: 'user', content: '[系统验收] 还没做完：目标新增 ' + taskGoal.target + ' 个「' + taskGoal.label + '」，背包实际只新增了 ' + got + ' 个，还差 ' + (taskGoal.target - got) + ' 个。不要汇报完成，继续调用工具补齐；实在做不到就明确汇报卡点。' })
+            continue
+          }
+          log('[验收] 达标：' + taskGoal.label + ' 已新增 ' + got + '/' + taskGoal.target)
+        }
         let reply = String(out.reply || '').trim()
         if (!reply && emptyRetries < 1) { // 空回复：让它补一句有内容的
           emptyRetries++
