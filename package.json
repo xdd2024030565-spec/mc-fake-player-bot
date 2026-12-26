@@ -1,0 +1,10 @@
+{
+  "name": "mc-fake-player-bot",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Minecraft Java fake-player bot: idle, auto-reconnect, optional AI chat replies",
+  "main": "bot.js",
+  "scripts": { "start": "node bot.js" },
+  "dependencies": { "mineflayer": "^4.0.0" },
+  "engines": { "node": ">=18" }
+}
