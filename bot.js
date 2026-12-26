@@ -136,9 +136,18 @@ function sayChat(bot, text) {
 
 // ---- 长期记忆 memory.json ----
 const memPath = path.join(__dirname, 'memory.json')
-let longFacts = [], savedSummary = '', savedHistory = []
-try { const m = JSON.parse(fs.readFileSync(memPath, 'utf8')); longFacts = m.facts || []; savedSummary = m.summary || ''; savedHistory = m.history || [] } catch {}
-function saveFacts() { try { fs.writeFileSync(memPath, JSON.stringify({ facts: longFacts, summary: typeof summary !== 'undefined' ? summary : savedSummary, history: (typeof history !== 'undefined' ? history : savedHistory).slice(-30) }, null, 2)) } catch (e) { log('记忆保存失败:', e.message) } }
+let longFacts = [], savedSummary = '', savedHistory = [], taskCheckpoint = null
+try { const m = JSON.parse(fs.readFileSync(memPath, 'utf8')); longFacts = m.facts || []; savedSummary = m.summary || ''; savedHistory = m.history || []; taskCheckpoint = m.checkpoint || null } catch {}
+function saveFacts() { try { fs.writeFileSync(memPath, JSON.stringify({ facts: longFacts, summary: typeof summary !== 'undefined' ? summary : savedSummary, history: (typeof history !== 'undefined' ? history : savedHistory).slice(-30), checkpoint: taskCheckpoint }, null, 2)) } catch (e) { log('记忆保存失败:', e.message) } }
+// 任务检查点（吸收 CaYa TaskQueue 被打断后重新入队 + ADAM checkpoint）：长任务每步落盘，
+// 断线/重启后凭检查点自动续跑，不再一断线就把任务丢了。完成/喊停/卡死停下时清除。
+function saveCheckpoint(last) {
+  if (!currentTask) return
+  const resumes = (taskCheckpoint && taskCheckpoint.task === currentTask) ? (taskCheckpoint.resumes || 0) : 0
+  taskCheckpoint = { task: currentTask, last: String(last || '').slice(0, 200), at: Date.now(), resumes }
+  saveFacts()
+}
+function clearCheckpoint() { if (taskCheckpoint) { taskCheckpoint = null; saveFacts() } }
 
 // ---- 对话历史 + 上下文压缩 ----
 let history = savedHistory.filter(h => !/调用工具|<tool_call>|DSML|invoke name=/.test(h.content || '')) // 重启恢复，过滤工具残片防模仿
@@ -761,7 +770,9 @@ async function agentLoop(bot, from, text) {
   if (!cfg.aiKey || !cfg.aiBase) { sayChat(bot, '没配 AI，只能用 !goto !come !follow !mine !stop !status'); return }
   const token = taskToken
   agentRunning = true
-  if (!text.startsWith('[续跑]')) { currentTask = text; selfResumeCount = 0 }
+  const taskLike = /续跑|去|来|挖|砍|做|点|开|关|发|送|给|找|打|吃|睡|放|建|合成|收集|杀|tp|传送|跟|停|查|报告|设置|使用|记住|忘掉/.test(text)
+  if (!text.startsWith('[续跑]')) { if (taskLike) { currentTask = text; selfResumeCount = 0; taskCheckpoint = null } }
+  else if (!currentTask && taskCheckpoint) currentTask = taskCheckpoint.task
   history.push({ role: 'user', content: from + ' 说：' + text })
   try {
     await modelReady
@@ -770,7 +781,7 @@ async function agentLoop(bot, from, text) {
     let lastToolFailed = false, lastFailure = '', lastToolSig = '', failStreak = 0
     const stallSeen = new Map() // 停滞指纹计数（吸收 MemorySmith Replan Governor）：动作+世界状态都没变=原地打转
     const stateFp = () => { try { const p = bot.entity.position; const inv = bot.inventory.items().map(i => i.name + ':' + i.count).sort().join(','); return [p.x.toFixed(0), p.y.toFixed(0), p.z.toFixed(0), Math.round(bot.health || 0), Math.round(bot.food || 0), inv].join('|') } catch { return '' } }
-    const taskLike = /去|来|挖|砍|做|点|开|关|发|送|给|找|打|吃|睡|放|建|合成|收集|杀|tp|传送|跟|停|查|报告|设置|使用|记住|忘掉/.test(text)
+    if (taskLike && !text.startsWith('[续跑]')) saveCheckpoint('任务开始')
     for (let step = 0; ; step++) { // 无轮数限制，做到完成或主人喊停
       if (token !== taskToken) { log('[AI] 任务被中断'); setStatus(''); return }
       const messages = [
@@ -780,6 +791,7 @@ async function agentLoop(bot, from, text) {
       ]
       setStatus('思考中（第' + (step + 1) + '步）')
       const raw = await aiChat(cfg.aiModel, messages, 400)
+      if (token !== taskToken) { log('[AI] 任务已被中断/断线，旧循环退出'); return } // 防僵尸循环误清检查点或在死连接上发言
       const out = parseModelOutput(raw)
       if (out.formatError) { // 串格式/空输出：原文不外发，喂回让它重出
         if (formatRetries < 2) {
@@ -794,6 +806,7 @@ async function agentLoop(bot, from, text) {
         history.push({ role: 'assistant', content: reply })
         log(C.blue + '[回复] ' + reply + C.reset)
         sayChat(bot, reply)
+        currentTask = ''; clearCheckpoint()
         return
       }
       if (out.thought) log(C.magenta + '[AI] ' + out.thought + C.reset)
@@ -822,7 +835,7 @@ async function agentLoop(bot, from, text) {
           selfResumeCount++
           log('[自主] 任务未确认完成，自动续跑第' + selfResumeCount + '次')
           setTimeout(() => { if (!agentRunning) agentLoop(bot, from, '[续跑] 继续完成刚才的任务：' + currentTask) }, 1500)
-        } else { currentTask = '' }
+        } else { currentTask = ''; clearCheckpoint() }
         return
       }
       const tool = tools[out.tool]
@@ -846,6 +859,8 @@ async function agentLoop(bot, from, text) {
       stallSeen.set(stallKey, stallCount)
       if (stallSeen.size > 200) stallSeen.clear()
       toolStartedAt = 0
+      if (taskLike) saveCheckpoint(out.tool + ': ' + result)
+      if (token !== taskToken) { log('[AI] 任务已被中断/断线，进度已存检查点，旧循环退出'); return }
       log(C.green + '[工具结果] ' + result + C.reset)
       history.push({ role: 'assistant', content: '调用工具 ' + out.tool + ' ' + JSON.stringify(out.args || {}) })
       if (stallCount >= 5) { // 警告后仍原地打转：主动停下汇报，不无限烧 API（ollaCraft 步数上限思路）
@@ -853,7 +868,7 @@ async function agentLoop(bot, from, text) {
         history.push({ role: 'assistant', content: reply })
         log(C.blue + '[回复] ' + reply + C.reset)
         sayChat(bot, reply)
-        currentTask = ''
+        currentTask = ''; clearCheckpoint()
         return
       }
       history.push({ role: 'user', content: '[工具结果] ' + result + (failStreak >= 3 ? '\n[系统] 同一操作已连败 ' + failStreak + ' 次，禁止原样重试：换工具/换参数/先感知确认，做不到就汇报卡点。' : '') + (stallCount >= 3 ? '\n[系统] 你已在世界状态不变的情况下重复同一动作 ' + stallCount + ' 次，属于原地打转：立刻换工具/换目标/先感知，做不到就汇报卡点，不要再重复。' : '') })
@@ -874,7 +889,7 @@ async function agentLoop(bot, from, text) {
 function stopAll(bot) {
   taskToken++
   msgQueue.length = 0
-  currentTask = ''; selfResumeCount = 99 // 动作管理器：主人喊停，取消续跑
+  currentTask = ''; selfResumeCount = 99; clearCheckpoint() // 动作管理器：主人喊停，取消续跑并清检查点
   agentRunning = false
   queueRunning = false // 停止后队列解锁，新消息不再误判排队
   toolStartedAt = 0
@@ -936,8 +951,9 @@ async function processQueue() {
           text += '；' + msgQueue.shift().text
         }
       }
-      if (text.startsWith('!') && await runDirect(first.bot, first.from, text)) continue
-      await agentLoop(first.bot, first.from, text)
+      const liveBot = (currentBot && currentBot.entity) ? currentBot : first.bot // 断线重连后队列改绑新 bot，不拿死连接执行
+      if (text.startsWith('!') && await runDirect(liveBot, first.from, text)) continue
+      await agentLoop(liveBot, first.from, text)
     }
   } finally { queueRunning = false; if (!agentRunning) setStatus('') }
 }
@@ -1001,6 +1017,17 @@ function start() {
     else if (cfg.loginPassword && !handleDialog.seen) setTimeout(() => bot.chat('/login ' + cfg.loginPassword), 1500)
     // 纯净模式优化：把主人加进假人的纯净列表
     if (cfg.owner) setTimeout(() => bot.chat('/purelist add ' + cfg.owner), 6000)
+    // 检查点续跑：等登录/公告/纯净列表都处理完再恢复未完成长任务（30分钟内、最多续3次防死循环）
+    const tryResume = (n) => {
+      const cp = taskCheckpoint
+      if (!cp || !bot.entity || bot !== currentBot) return
+      if (Date.now() - cp.at > 30 * 60 * 1000 || (cp.resumes || 0) >= 3) { log('[自主] 未完成任务检查点已过期或续跑次数用完，已清除：' + cp.task); clearCheckpoint(); return }
+      if (agentRunning) { if (n < 4) setTimeout(() => tryResume(n + 1), 15000); return }
+      cp.resumes = (cp.resumes || 0) + 1; cp.at = Date.now(); saveFacts()
+      log('[自主] 恢复未完成任务（第' + cp.resumes + '次续跑）：' + cp.task)
+      agentLoop(bot, cfg.owner, '[续跑] 断线或重启后继续未完成任务：' + cp.task + '。上次进度：' + (cp.last || '未知') + '。先感知确认现状，已完成的部分不要重复。')
+    }
+    setTimeout(() => tryResume(0), 12000)
     // 「单击左键加入」：进服后每 3 秒挥一次手，挥 10 次
     let swings = 0
     const swingTimer = setInterval(() => {
@@ -1069,6 +1096,12 @@ function start() {
   bot.on('error', (e) => log('错误:', e.message))
   bot.on('end', (reason) => {
     clearInterval(bot._afk); clearInterval(bot._auto)
+    if (agentRunning && currentTask) { // 长任务被断线打断：检查点已落盘，作废旧循环，重连后自动续跑
+      saveCheckpoint('断线中断，等待重连后继续')
+      taskToken++; agentRunning = false; queueRunning = false; toolStartedAt = 0; setStatus('')
+      try { bot.pathfinder.setGoal(null); bot.clearControlStates() } catch {}
+      log('[自主] 断线打断任务，已存检查点，重连后自动继续：' + currentTask)
+    }
     log('断开(' + reason + ')，' + reconnectDelay / 1000 + 's 后重连')
     setTimeout(start, reconnectDelay)
     reconnectDelay = Math.min(reconnectDelay * 2, 120000) // 退避上限2分钟
