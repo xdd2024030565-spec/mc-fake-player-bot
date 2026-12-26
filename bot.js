@@ -341,7 +341,26 @@ function findItem(bot, name) {
 }
 async function gotoNear(bot, pos, range) {
   if (agentRunning) setStatus('寻路中')
-  await bot.pathfinder.goto(new goals.GoalNear(pos.x, pos.y, pos.z, range ?? 2))
+  // 进展感知寻路（吸收 MC-CIV 的 thinkTimeout + 无进展放弃）：不可达/被堵目标
+  // 不再挂满工具 watchdog 的 180s，20s 没靠近就快速报错回喂模型换目标/换路线；
+  // 只要在持续靠近，长途跋涉不受影响。
+  const goal = new goals.GoalNear(pos.x, pos.y, pos.z, range ?? 2)
+  const dist = () => bot.entity ? bot.entity.position.distanceTo(pos) : Infinity
+  let best = dist(), lastProgress = Date.now(), timer
+  const stuck = new Promise((_, reject) => {
+    timer = setInterval(() => {
+      const d = dist()
+      if (d < best - 1) { best = d; lastProgress = Date.now() }
+      else if (Date.now() - lastProgress > 20000 && d > (range ?? 2) + 1) {
+        clearInterval(timer)
+        try { bot.pathfinder.setGoal(null); bot.clearControlStates() } catch {}
+        reject(new Error('寻路无进展已放弃：20s 没靠近目标（还差约 ' + Math.round(d) + ' 格），目标可能不可达或被堵；换个目标、走近一点再试，或先感知周围找路'))
+      }
+    }, 2000)
+  })
+  const nav = bot.pathfinder.goto(goal)
+  nav.catch(() => {}) // 无进展放弃后 goto 的迟到拒绝不算未处理异常
+  try { await Promise.race([nav, stuck]) } finally { clearInterval(timer) }
 }
 async function equipBestTool(bot, block) {
   let best = null, bestTime = Infinity
@@ -976,6 +995,7 @@ function start() {
     reconnectDelay = 5000
     const mv = new Movements(bot); mv.canDig = false // 防传送后区块未加载时 pathfinder digTime 空指针崩溃
     bot.pathfinder.setMovements(mv)
+    bot.pathfinder.thinkTimeout = 15000 // 吸收 MC-CIV：单次算路最多想 15s，防复杂地形算路卡死长任务
     { const p = bot.entity.position; log(C.blue + '进入世界成功，坐标 (' + Math.floor(p.x) + ', ' + Math.floor(p.y) + ', ' + Math.floor(p.z) + ')' + C.reset) }
     if (pendingCommand) { const c = pendingCommand; pendingCommand = ''; setTimeout(() => bot.chat('/' + c), 1000) }
     else if (cfg.loginPassword && !handleDialog.seen) setTimeout(() => bot.chat('/login ' + cfg.loginPassword), 1500)
