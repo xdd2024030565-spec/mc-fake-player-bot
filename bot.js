@@ -1,4 +1,4 @@
-// Minecraft Java 假人：挂机 + 自动重连 + 可选 AI 聊天回复
+// Minecraft Java 假人 Agent：感知-思考-工具-观察循环 + 记忆压缩 + 自主模式
 // 用法：cp .env.example .env 填好后 npm install && npm start
 const fs = require('fs')
 const path = require('path')
@@ -12,46 +12,159 @@ if (fs.existsSync(envPath)) {
   }
 }
 
+
+// ---- 终端状态栏转圈 + log 包装：输出先清状态行再重绘，不与输入打架 ----
+const C = { reset: '\x1b[0m', cyan: '\x1b[36m', magenta: '\x1b[35m', yellow: '\x1b[33m', green: '\x1b[32m', blue: '\x1b[94m', gray: '\x1b[90m', white: '\x1b[97m' }
+const util = require('util')
+let rl = null // readline 实例，文件底部创建
+let statusText = '' // 空 = 空闲，显示提示符；非空 = 忙，显示转圈+状态
+let toolStartedAt = 0 // 当前工具开始时间，超5秒状态栏显示已用秒数
+let spinIdx = 0
+const SPIN = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏']
+function statusLine() {
+  const input = rl ? rl.line : ''
+  if (!statusText) return '指挥> ' + input
+  let elapsed = ''
+  if (toolStartedAt && Date.now() - toolStartedAt > 5000) elapsed = '（已用 ' + Math.floor((Date.now() - toolStartedAt) / 1000) + 's）'
+  return C.yellow + SPIN[spinIdx % SPIN.length] + ' ' + statusText + elapsed + C.reset + ' | 指挥> ' + input
+}
+function drawStatus() {
+  if (!process.stdout.isTTY) return
+  process.stdout.write('\r\x1b[2K' + statusLine())
+}
+function log(...args) {
+  const text = util.format(...args)
+  if (process.stdout.isTTY) process.stdout.write('\r\x1b[2K' + text + '\n')
+  else process.stdout.write(text + '\n')
+  drawStatus()
+}
+function setStatus(text) { statusText = text || ''; drawStatus() }
+setInterval(() => { if (statusText) { spinIdx++; drawStatus() } }, 120).unref?.()
+
+// ---- 工具错误中文化：英文报错翻译成人话并附建议，喂回 AI 换方法 ----
+function translateError(e) {
+  const msg = String(e?.message || e || '未知错误')
+  const rules = [
+    [/not sleeping|bed.*(occupied|taken)|monsters? nearby/i, '没能睡着，可能附近有怪物、床被占用或还不是夜晚；建议先右键床设重生点，或等夜晚再睡'],
+    [/no path|path.*not found|unreachable|no route/i, '找不到路，可能被方块挡住或目标太远/不在加载范围；建议换个位置、走近一点或用 tpa'],
+    [/target not found|entity not found|no target|invalid target/i, '找不到目标，可能已离开或不在加载范围；建议走近后重试或换个目标'],
+    [/goal.*changed|path.*stopped|interrupted/i, '移动被中断；建议重新下达移动指令'],
+    [/timed? ?out|timeout/i, '操作超时，服务器或网络可能卡了；建议稍等后重试'],
+    [/cannot dig|dig.*fail|too far.*dig/i, '挖不动，可能距离太远或工具不对；建议走近并换合适的工具'],
+    [/cannot place|place.*fail|block.*occupied/i, '放不下，目标位置可能被占用或没有依托方块；建议换个位置'],
+    [/inventory full|no space/i, '背包满了；建议先存箱子或丢掉没用的东西'],
+    [/missing ingredient|not enough|insufficient/i, '材料不够；建议先采集或从箱子取材料'],
+    [/econnreset|socket|connection.*(closed|lost|reset)|disconnected/i, '连接中断，等待自动重连后再试'],
+    [/invalid block|block not found/i, '找不到这个方块，可能名字不对或附近没有；建议确认英文 id 并走近'],
+    [/already (sleeping|eating|digging)/i, '正在进行同样的动作，等它完成再试'],
+  ]
+  for (const [re, zh] of rules) if (re.test(msg)) return zh + '（原错误: ' + msg + '）'
+  return msg
+}
+
 const cfg = {
   host: process.env.MC_HOST,
   port: parseInt(process.env.MC_PORT || '25565', 10),
+  target: process.env.MC_TARGET || '', // SRV 实际目标，如 mc3.mc6.cn；握手域名仍用 MC_HOST
+  targetPort: parseInt(process.env.MC_TARGET_PORT || '0', 10),
+  owner: process.env.MC_OWNER || '', // 主人游戏名，只有他能指挥干活
   username: process.env.MC_USERNAME || 'FakePlayer01',
   auth: process.env.MC_AUTH || 'offline', // offline | microsoft
   version: process.env.MC_VERSION || false,
   loginPassword: process.env.MC_LOGIN_PASSWORD || '',
   aiBase: (process.env.AI_BASE_URL || '').replace(/\/$/, ''),
   aiKey: process.env.AI_API_KEY || '',
-  aiModel: process.env.AI_MODEL || 'deepseek-chat'
+  aiModel: process.env.AI_MODEL || 'auto', // auto/留空 = 启动时从接口 /models 自动拉取
+  flashModel: '' // 压缩摘要用，优先 deepseek-flash
 }
-if (!cfg.host) { console.error('缺 MC_HOST，先 cp .env.example .env 并填写'); process.exit(1) }
+// 自动拉取模型列表：任务优先 deepseek-chat，压缩优先 deepseek-flash
+const modelReady = (async () => {
+  if (!cfg.aiKey || !cfg.aiBase) return
+  try {
+    const res = await fetch(cfg.aiBase + '/models', { headers: { Authorization: 'Bearer ' + cfg.aiKey } })
+    const data = await res.json()
+    const ids = (data?.data || []).map(m => m.id).filter(Boolean)
+    if (!ids.length) throw new Error('模型列表为空')
+    if (!cfg.aiModel || cfg.aiModel === 'auto') cfg.aiModel = ids.includes('deepseek-flash') ? 'deepseek-flash' : ids[0]
+    cfg.flashModel = ids.includes('deepseek-flash') ? 'deepseek-flash' : cfg.aiModel
+    log('AI 模型已自动拉取: 任务=' + cfg.aiModel + ' 压缩=' + cfg.flashModel + '（共 ' + ids.length + ' 个可选）')
+  } catch (e) {
+    if (!cfg.aiModel || cfg.aiModel === 'auto') cfg.aiModel = 'deepseek-flash'
+    cfg.flashModel = cfg.aiModel
+    log('自动拉取模型失败，回退 ' + cfg.aiModel + ':', e.message)
+  }
+})()
+if (!cfg.host) { log('缺 MC_HOST，先 cp .env.example .env 并填写'); process.exit(1) }
 const mineflayer = require('mineflayer') // 先 npm install
+const net = require('net')
+const { pathfinder, Movements, goals } = require('mineflayer-pathfinder')
+const { Vec3 } = require('vec3')
 
 let reconnectDelay = 5000
 let lastAiAt = 0
+let currentBot = null
+let firstTry = true
+let agentRunning = false
+let currentTask = '' // self-prompter: 当前长任务，意外结束时自动续跑
+let selfResumeCount = 0
+let taskToken = 0 // stop 时递增，中断当前任务循环
 
-async function aiReply(bot, from, text) {
-  if (!cfg.aiKey || !cfg.aiBase) return
-  const now = Date.now()
-  if (now - lastAiAt < 8000) return // 限频，防刷 API 费
-  lastAiAt = now
+// ---- 聊天队列：长消息按90字分段，每条间隔2.5秒，防服务器发言限速 ----
+let chatQueue = Promise.resolve()
+function sayChat(bot, text) {
+  // 清洗非法字符：换行/控制符/§颜色码/零宽字符会触发服务器踢出
+  let s = String(text || '')
+    .replace(/§[0-9a-fk-or]/gi, '')
+    .replace(/[\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\ufeff]/g, ' ')
+    .replace(/\s+/g, ' ').trim()
+  if (!s) return
+  const isCmd = s.startsWith('/')
+  if (!isCmd && s.length > 180) s = s.slice(0, 177) + '...'
+  const chunks = []
+  for (let i = 0; i < s.length; i += 90) chunks.push(s.slice(i, i + 90))
+  for (const c of chunks.slice(0, 2)) {
+    chatQueue = chatQueue.then(async () => { try { bot.chat(c) } catch {}; await new Promise(r => setTimeout(r, 3000)) }).catch(() => {})
+  }
+}
+
+// ---- 长期记忆 memory.json ----
+const memPath = path.join(__dirname, 'memory.json')
+let longFacts = [], savedSummary = '', savedHistory = []
+try { const m = JSON.parse(fs.readFileSync(memPath, 'utf8')); longFacts = m.facts || []; savedSummary = m.summary || ''; savedHistory = m.history || [] } catch {}
+function saveFacts() { try { fs.writeFileSync(memPath, JSON.stringify({ facts: longFacts, summary: typeof summary !== 'undefined' ? summary : savedSummary, history: (typeof history !== 'undefined' ? history : savedHistory).slice(-30) }, null, 2)) } catch (e) { log('记忆保存失败:', e.message) } }
+
+// ---- 对话历史 + 上下文压缩 ----
+let history = savedHistory.filter(h => !/调用工具|<tool_call>|DSML|invoke name=/.test(h.content || '')) // 重启恢复，过滤工具残片防模仿
+let summary = savedSummary
+async function aiChat(model, messages, maxTokens) {
+  const res = await fetch(cfg.aiBase + '/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + cfg.aiKey },
+    body: JSON.stringify({ model, messages, max_tokens: maxTokens || 400 })
+  })
+  const data = await res.json()
+  if (data?.error) throw new Error(data.error.message || JSON.stringify(data.error))
+  return data?.choices?.[0]?.message?.content || ''
+}
+async function compressIfNeeded() {
+  const total = history.reduce((n, m) => n + m.content.length, 0) + summary.length
+  if (total <= 12000 || history.length < 4) return
+  const half = Math.floor(history.length / 2)
+  const old = history.slice(0, half)
   try {
-    const pos = bot.entity ? bot.entity.position : null
-    const res = await fetch(cfg.aiBase + '/chat/completions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + cfg.aiKey },
-      body: JSON.stringify({
-        model: cfg.aiModel,
-        messages: [
-          { role: 'system', content: `你是 Minecraft 服务器里的玩家 ${cfg.username}，用中文简短回复（不超过60字），不要提自己是AI或程序。当前位置 ${pos ? pos.toString() : '未知'}，血量 ${bot.health ?? '未知'}。` },
-          { role: 'user', content: `${from} 说：${text}` }
-        ],
-        max_tokens: 120
-      })
-    })
-    const data = await res.json()
-    const reply = data?.choices?.[0]?.message?.content?.trim()
-    if (reply) bot.chat(reply.slice(0, 200))
-  } catch (e) { console.error('AI 调用失败:', e.message) }
+    await modelReady
+    const text = old.map(m => m.role + ': ' + m.content).join('\n')
+    const s = await aiChat(cfg.flashModel || cfg.aiModel, [
+      { role: 'system', content: '把下面的 Minecraft 假人与主人的对话压缩成简短中文摘要，保留：任务进展、主人交代的事、重要地点坐标、约定。不要编造。' },
+      { role: 'user', content: (summary ? '已有摘要：' + summary + '\n新对话：\n' : '') + text }
+    ], 500)
+    if (s.trim()) summary = s.trim()
+    history = history.slice(half)
+    log('[记忆] 已压缩上下文，摘要 ' + summary.length + ' 字，保留最近 ' + history.length + ' 条')
+  } catch (e) {
+    history = history.slice(half) // 压缩失败就直接丢旧的，防爆上下文
+    log('[记忆] 压缩失败已截断旧历史:', e.message)
+  }
 }
 
 // ---- Dialog 登录对话框处理（1.21.6+ 官方对话框，AuthMeUI 类插件）----
@@ -72,7 +185,15 @@ function textOf(t) {
   return (t.text || '') + (Array.isArray(t.extra) ? t.extra.map(textOf).join('') : '')
 }
 let pendingCommand = ''
-function handleDialog(bot, raw) {
+let dialogChain = Promise.resolve()
+function handleDialog(bot, raw) { // 多个公告排队逐个点，间隔1秒，防第二个被吞
+  dialogChain = dialogChain.then(async () => {
+    handleDialogInner(bot, raw)
+    await new Promise(r => setTimeout(r, 1000))
+  }).catch(() => {})
+}
+function handleDialogInner(bot, raw) {
+  handleDialog.seen = true
   try {
     const d = unwrap(raw?.data ?? raw)
     const inputs = Array.isArray(d.inputs) ? d.inputs : []
@@ -88,17 +209,26 @@ function handleDialog(bot, raw) {
     if (Array.isArray(d.actions)) actions = d.actions
     else if (d.yes) actions = [d.yes, d.no].filter(Boolean)
     else if (d.action) actions = [d.action]
-    const pick = actions.find(a => /登录|注册|确认|同意|login|register|submit/i.test(textOf(a.label)))
-      || actions.find(a => !/取消|关闭|cancel|close/i.test(textOf(a.label)))
-    console.log('收到对话框:', textOf(d.title), '| 输入框:', inputs.map(i => i.key).join(','),
+    if (d.exit_action) actions = [...actions, d.exit_action] // 公告框的「我已阅读」在这
+    const pick = actions.find(a => /登录|注册|login|register|submit/i.test(textOf(a.label)))
+      || actions.find(a => /我已阅读|已阅读/.test(textOf(a.label)))
+      || actions.find(a => /下一页|继续|完成|确定|同意|关闭|next|continue|done|close/i.test(textOf(a.label)))
+      || actions.find(a => !/取消|上一页|cancel|prev/i.test(textOf(a.label)))
+    // 防同一对话框无限刷：同标题+按钮 800ms 内只点一次，累计超 30 次停手
+    const sig = textOf(d.title) + '|' + textOf(pick?.label)
+    const now = Date.now()
+    handleDialog.count = sig === handleDialog.lastSig ? (handleDialog.count || 0) + 1 : 0
+    handleDialog.lastSig = sig; handleDialog.lastAt = now
+    if (handleDialog.count > 30) { log('对话框重复太多次，停手:', sig); return }
+    if (process.env.DEBUG) log('收到对话框:', textOf(d.title), '| 输入框:', inputs.map(i => i.key).join(','),
       '| 按钮:', actions.map(a => textOf(a.label)).join(','))
-    if (!pick?.action) { console.log('对话框无可点按钮，等待服务器处理'); return }
+    if (!pick?.action) { log('对话框无可点按钮，等待服务器处理'); return }
     const act = pick.action
     if (/run_command/.test(act.type || '')) {
       let cmd = act.template || act.command || ''
       for (const k in values) cmd = cmd.split('$(' + k + ')').join(String(values[k]))
       pendingCommand = cmd.replace(/^\//, '')
-      console.log('对话框将执行命令（进服后发送）:', pendingCommand.replace(cfg.loginPassword, '***'))
+      log('对话框将执行命令（进服后发送）:', pendingCommand.replace(cfg.loginPassword, '***'))
       if (bot.entity) { bot.chat('/' + pendingCommand); pendingCommand = '' }
     } else { // dynamic/custom 或 custom：回 custom_click_action
       const payload = { type: 'compound', name: '', value: {} }
@@ -108,53 +238,765 @@ function handleDialog(bot, raw) {
           : { type: 'string', value: String(values[k]) }
       }
       bot._client.write('custom_click_action', { id: act.id, nbt: payload })
-      console.log('已回对话框按钮:', textOf(pick.label), act.id)
+      if (process.env.DEBUG) log('已回对话框按钮:', textOf(pick.label), act.id)
+      // 公告关闭后服务器常要求左键加入，延迟挥手几次
+      if (/阅读|关闭|完成/.test(textOf(pick.label))) {
+        let n = 0
+        const t = setInterval(() => { if (!bot.entity || ++n > 5) return clearInterval(t); try { bot.swingArm() } catch {} }, 2000)
+      }
     }
-  } catch (e) { console.error('对话框处理失败:', e.message) }
+  } catch (e) { log('对话框处理失败:', e.message) }
+}
+
+// ---- 感知 ----
+const HOSTILES = new Set(['zombie', 'skeleton', 'creeper', 'spider', 'cave_spider', 'enderman', 'witch', 'slime', 'magma_cube', 'blaze', 'ghast', 'piglin_brute', 'hoglin', 'zoglin', 'drowned', 'husk', 'stray', 'phantom', 'pillager', 'vindicator', 'evoker', 'ravager', 'warden', 'silverfish', 'endermite', 'guardian', 'elder_guardian', 'shulker', 'vex', 'wither_skeleton'])
+function invSummary(bot) {
+  const map = {}
+  for (const it of bot.inventory.items()) map[it.name] = (map[it.name] || 0) + it.count
+  const entries = Object.entries(map)
+  const shown = entries.slice(0, 25).map(([n, c]) => n + 'x' + c).join(', ')
+  return shown + (entries.length > 25 ? ' 等' + entries.length + '种' : '') || '空'
+}
+function perception(bot) {
+  const p = bot.entity.position
+  const tod = bot.time ? bot.time.timeOfDay : 0
+  const when = tod < 12000 ? '白天' : tod < 13800 ? '黄昏' : tod < 22200 ? '夜晚' : '黎明'
+  const players = Object.values(bot.players)
+    .filter(pl => pl.entity && pl.username !== bot.username)
+    .map(pl => pl.username + '(' + Math.round(pl.entity.position.distanceTo(p)) + '格)')
+    .join(', ') || '无'
+  const mobs = {}
+  for (const e of Object.values(bot.entities)) {
+    if (!e || e === bot.entity || e.type === 'player' || !e.position) continue
+    const d = e.position.distanceTo(p)
+    if (d > 24) continue
+    const name = e.name || e.displayName || e.type
+    if (!mobs[name] || d < mobs[name]) mobs[name] = Math.round(d)
+  }
+  const mobStr = Object.entries(mobs).slice(0, 10).map(([n, d]) => n + '(' + d + '格)').join(', ') || '无'
+  const blocks = {}
+  const base = p.floored()
+  for (let dx = -8; dx <= 8; dx++) for (let dy = -4; dy <= 4; dy++) for (let dz = -8; dz <= 8; dz++) {
+    const b = bot.blockAt(base.offset(dx, dy, dz))
+    if (b && b.name !== 'air' && b.name !== 'cave_air') blocks[b.name] = (blocks[b.name] || 0) + 1
+  }
+  const blockStr = Object.entries(blocks).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([n, c]) => n + 'x' + c).join(', ')
+  return '位置 ' + Math.round(p.x) + ',' + Math.round(p.y) + ',' + Math.round(p.z) +
+    ' 血量 ' + Math.round(bot.health ?? 0) + '/20 饥饿 ' + (bot.food ?? '?') + '/20 时间 ' + when +
+    '\n手持 ' + (bot.heldItem ? bot.heldItem.name : '无') + ' 背包: ' + invSummary(bot) +
+    '\n附近玩家: ' + players + '\n附近生物: ' + mobStr + '\n附近方块: ' + blockStr
+}
+
+// ---- 工具库 ----
+function findItem(bot, name) {
+  return bot.inventory.items().find(i => i.name === name) || bot.inventory.items().find(i => i.name.includes(name))
+}
+async function gotoNear(bot, pos, range) {
+  if (agentRunning) setStatus('寻路中')
+  await bot.pathfinder.goto(new goals.GoalNear(pos.x, pos.y, pos.z, range ?? 2))
+}
+async function equipBestTool(bot, block) {
+  let best = null, bestTime = Infinity
+  for (const it of bot.inventory.items()) {
+    const t = block.digTime(it.type, false, false, false, [], bot.entity.effects)
+    if (t < bestTime) { bestTime = t; best = it }
+  }
+  if (best && bot.heldItem?.type !== best.type) await bot.equip(best, 'hand').catch(() => {})
+}
+function nearestHostile(bot, maxDist) {
+  let best = null, bd = maxDist || 24
+  for (const e of Object.values(bot.entities)) {
+    if (!e || !e.position || !HOSTILES.has(e.name)) continue
+    const d = e.position.distanceTo(bot.entity.position)
+    if (d < bd) { bd = d; best = e }
+  }
+  return best
+}
+
+// ---- 读书：从物品 NBT/components 里提取书名/作者/页面文字 ----
+function deepPlain(v, depth) { // Map/组件结构转普通对象，防循环
+  if (v === null || typeof v !== 'object' || (depth || 0) > 12) return v
+  if (v instanceof Map) { const o = {}; for (const [k, val] of v) o[String(k)] = deepPlain(val, (depth || 0) + 1); return o }
+  if (Array.isArray(v)) return v.map(x => deepPlain(x, (depth || 0) + 1))
+  const o = {}; for (const k of Object.keys(v)) { try { o[k] = deepPlain(v[k], (depth || 0) + 1) } catch {} }
+  return o
+}
+function bookText(v) { // 页面/标题可能是纯文本、JSON 组件字符串、{raw,filtered} 或组件对象
+  if (v === null || v === undefined) return ''
+  if (typeof v === 'object') {
+    if (typeof v.raw === 'string') return bookText(v.raw)
+    if (typeof v.filtered === 'string') return bookText(v.filtered)
+    return textOf(v)
+  }
+  const str = String(v)
+  if (/^\s*[[{]/.test(str)) { try { return textOf(JSON.parse(str)) } catch {} }
+  return str.replace(/§[0-9a-fk-or]/gi, '')
+}
+function findBookData(node, depth, acc) { // 递归找带 pages 的对象（兼容旧 NBT 与新 components）
+  if (!node || typeof node !== 'object' || (depth || 0) > 12) return acc
+  if (Array.isArray(node.pages) && node.pages.length && !acc.pages) {
+    acc.pages = node.pages
+    if (node.title !== undefined) acc.title = node.title
+    if (node.author !== undefined) acc.author = node.author
+  }
+  if (acc.title === undefined && node.title !== undefined && (node.author !== undefined || node.pages)) acc.title = node.title
+  if (acc.author === undefined && node.author !== undefined) acc.author = node.author
+  for (const k of Object.keys(node)) findBookData(node[k], (depth || 0) + 1, acc)
+  return acc
+}
+const CMD_WHITELIST = ['tpa', 'tpaccept', 'tpdeny', 'home', 'sethome', 'delhome', 'spawn', 'rtp', 'pure', 'purelist', 'msg', 'warp', 'back', 'kit']
+const tools = {
+  async goto(bot, a) { await gotoNear(bot, new Vec3(+a.x, +a.y, +a.z), 1); const p = bot.entity.position; return '已到达 ' + Math.round(p.x) + ',' + Math.round(p.y) + ',' + Math.round(p.z) },
+  async come(bot, a) {
+    const t = bot.players[a.player || cfg.owner]?.entity
+    if (!t) throw new Error('看不见主人，距离太远或不在同一世界，建议用 tpa')
+    await gotoNear(bot, t.position, 2); return '已走到主人身边'
+  },
+  async follow(bot, a) {
+    const t = bot.players[a.player || cfg.owner]?.entity
+    if (!t) throw new Error('看不见主人，无法跟随')
+    bot.pathfinder.setGoal(new goals.GoalFollow(t, 2), true); return '开始跟随主人'
+  },
+  async stop_follow(bot) { bot.pathfinder.setGoal(null); bot.clearControlStates(); return '已停止移动/跟随' },
+  async mine(bot, a) {
+    const count = Math.min(parseInt(a.count || '1', 10) || 1, 64)
+    const ids = Object.values(bot.registry.blocksByName).filter(b => b.name.includes(a.block)).map(b => b.id)
+    if (!ids.length) throw new Error('没有叫 ' + a.block + ' 的方块')
+    let done = 0
+    if (agentRunning) setStatus('挖矿 0/' + count + ' ' + a.block)
+    for (let i = 0; i < count; i++) {
+      const found = bot.findBlock({ matching: ids, maxDistance: 48 })
+      if (!found) break
+      await gotoNear(bot, found.position, 3).catch(() => {})
+      const block = bot.blockAt(found.position)
+      if (block && bot.canDigBlock(block)) { await equipBestTool(bot, block); await bot.dig(block); done++; if (agentRunning) setStatus('挖矿 ' + done + '/' + count + ' ' + a.block) }
+    }
+    if (!done) throw new Error('附近48格内没找到可挖的 ' + a.block)
+    return '挖了 ' + done + ' 个 ' + a.block
+  },
+  async collect_items(bot) {
+    let n = 0
+    for (let i = 0; i < 20; i++) {
+      const drop = Object.values(bot.entities).find(e => e && e.name === 'item' && e.position && e.position.distanceTo(bot.entity.position) <= 16)
+      if (!drop) break
+      await gotoNear(bot, drop.position, 0).catch(() => {})
+      n++
+    }
+    return n ? '捡了附近 ' + n + ' 处掉落物' : '附近没有掉落物'
+  },
+  async craft(bot, a) {
+    const item = bot.registry.itemsByName[a.item]
+    if (!item) throw new Error('没有叫 ' + a.item + ' 的物品')
+    const count = Math.min(parseInt(a.count || '1', 10) || 1, 64)
+    let recipes = bot.recipesFor(item.id, null, 1, null)
+    let table = null
+    if (!recipes.length) {
+      const tableBlock = bot.findBlock({ matching: bot.registry.blocksByName.crafting_table.id, maxDistance: 32 })
+      if (tableBlock) { await gotoNear(bot, tableBlock.position, 3).catch(() => {}); table = bot.blockAt(tableBlock.position); recipes = bot.recipesFor(item.id, null, 1, table) }
+    }
+    if (!recipes.length) throw new Error('材料不够或附近没有工作台，无法合成 ' + a.item)
+    await bot.craft(recipes[0], count, table)
+    return '合成了 ' + count + ' 次 ' + a.item
+  },
+  async equip(bot, a) {
+    const it = findItem(bot, a.item)
+    if (!it) throw new Error('背包里没有 ' + a.item)
+    const dest = /helmet/.test(it.name) ? 'head' : /chestplate|elytra/.test(it.name) ? 'torso' : /leggings/.test(it.name) ? 'legs' : /boots/.test(it.name) ? 'feet' : 'hand'
+    await bot.equip(it, dest); return '已装备 ' + it.name + ' 到 ' + dest
+  },
+  async eat(bot) {
+    const foods = bot.registry.foodsByName || {}
+    const it = bot.inventory.items().find(i => foods[i.name])
+    if (!it) throw new Error('背包里没有食物')
+    await bot.equip(it, 'hand'); await bot.consume()
+    return '吃了 ' + it.name + '，饥饿 ' + bot.food + '/20'
+  },
+  async attack_nearest(bot) {
+    const target = nearestHostile(bot, 24)
+    if (!target) throw new Error('附近24格没有敌对生物')
+    const weapon = bot.inventory.items().find(i => /sword|axe/.test(i.name))
+    if (weapon) await bot.equip(weapon, 'hand').catch(() => {})
+    const name = target.name
+    const t0 = Date.now()
+    while (target.isValid && Date.now() - t0 < 20000) {
+      if (target.position.distanceTo(bot.entity.position) > 3) await gotoNear(bot, target.position, 2).catch(() => {})
+      await bot.lookAt(target.position.offset(0, target.height * 0.8, 0), true).catch(() => {})
+      bot.attack(target)
+      await new Promise(r => setTimeout(r, 600))
+    }
+    return target.isValid ? '打了 ' + name + ' 一阵，还没打死' : '已击杀 ' + name
+  },
+  async flee(bot) {
+    const h = nearestHostile(bot, 24)
+    const p = bot.entity.position
+    let dx = 16, dz = 0
+    if (h) { const vx = p.x - h.position.x, vz = p.z - h.position.z; const len = Math.hypot(vx, vz) || 1; dx = vx / len * 16; dz = vz / len * 16 }
+    await gotoNear(bot, new Vec3(p.x + dx, p.y, p.z + dz), 2).catch(() => {})
+    return '已逃离到 ' + Math.round(bot.entity.position.x) + ',' + Math.round(bot.entity.position.z)
+  },
+  async place_block(bot, a) {
+    const it = findItem(bot, a.block)
+    if (!it) throw new Error('背包里没有 ' + a.block)
+    const dest = new Vec3(+a.x, +a.y, +a.z)
+    await gotoNear(bot, dest, 3).catch(() => {})
+    await bot.equip(it, 'hand')
+    for (const off of [[0, -1, 0], [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1], [0, 1, 0]]) {
+      const ref = bot.blockAt(dest.offset(off[0], off[1], off[2]))
+      if (ref && ref.name !== 'air') {
+        await bot.placeBlock(ref, new Vec3(-off[0], -off[1], -off[2]))
+        return '已在 ' + a.x + ',' + a.y + ',' + a.z + ' 放置 ' + it.name
+      }
+    }
+    throw new Error('目标位置周围没有可依托的方块')
+  },
+  async interact_block(bot, a) {
+    const ids = Object.values(bot.registry.blocksByName).filter(b => b.name.includes(a.block)).map(b => b.id)
+    const found = bot.findBlock({ matching: ids, maxDistance: 48 })
+    if (!found) throw new Error('附近48格没找到 ' + a.block)
+    await gotoNear(bot, found.position, 3)
+    const block = bot.blockAt(found.position)
+    await bot.lookAt(block.position.offset(0.5, 0.5, 0.5), true).catch(() => {})
+    await bot.activateBlock(block)
+    return '已右键 ' + block.name + '（' + block.position.x + ',' + block.position.y + ',' + block.position.z + '）'
+  },
+  async sleep(bot) {
+    const ids = Object.values(bot.registry.blocksByName).filter(b => b.name.endsWith('_bed')).map(b => b.id)
+    const found = bot.findBlock({ matching: ids, maxDistance: 48 })
+    if (!found) throw new Error('附近48格没有床')
+    await gotoNear(bot, found.position, 2)
+    await bot.sleep(bot.blockAt(found.position))
+    return '已躺下睡觉'
+  },
+  async open_chest_deposit(bot, a) { return chestMove(bot, a, true) },
+  async open_chest_withdraw(bot, a) { return chestMove(bot, a, false) },
+  async give_item(bot, a) {
+    const it = findItem(bot, a.item)
+    if (!it) throw new Error('背包里没有 ' + a.item)
+    const t = bot.players[a.player || cfg.owner]?.entity
+    if (t) await gotoNear(bot, t.position, 2).catch(() => {})
+    const count = Math.min(parseInt(a.count || '1', 10) || 1, it.count)
+    await bot.toss(it.type, null, count)
+    return '已丢出 ' + it.name + ' x' + count + ' 给 ' + (a.player || cfg.owner)
+  },
+  async tpa(bot, a) { sayChat(bot, '/tpa ' + (a.player || cfg.owner)); return '已发送传送请求，等对方接受' },
+  async server_command(bot, a) {
+    let cmd = String(a.cmd || '').trim()
+    if (cmd && !cmd.startsWith('/')) cmd = '/' + cmd // 模型常漏斜杠，自动补
+    const m = cmd.match(/^\/([a-z]+)( [\w\- ]*)?$/)
+    if (!m || !CMD_WHITELIST.includes(m[1])) throw new Error('命令不在白名单: ' + cmd + '。这条指令不允许使用，换别的方法，不要再试这条指令')
+    sayChat(bot, cmd); return '已执行服务器命令 ' + cmd
+  },
+  async use_item(bot) {
+    if (!bot.heldItem) throw new Error('手里没拿东西，先用 equip 拿上物品再右键使用')
+    const name = bot.heldItem.name
+    bot.activateItem()
+    await new Promise(r => setTimeout(r, 500))
+    return '已右键使用手持物品 ' + name
+  },
+  async read_book(bot, a) {
+    const items = bot.inventory.items()
+    const book = (a.item ? findItem(bot, a.item) : null)
+      || items.find(i => i.name === 'written_book')
+      || items.find(i => i.name === 'writable_book')
+      || items.find(i => /book/.test(i.name))
+    if (!book) throw new Error('背包里没有书（written_book/writable_book 都没有），先确认书在不在背包里')
+    const sources = [book.nbt, book.components, book.componentMap, book.rawComponents]
+      .filter(Boolean).map(x => deepPlain(unwrap(x)))
+    let data = { pages: null }
+    for (const src of sources) { data = findBookData(src, 0, data); if (data.pages) break }
+    if (!data.pages || !data.pages.length) {
+      throw new Error('找到了 ' + book.name + '，但物品数据里没有可读的页面内容，可能是服务器插件的书、内容不在物品数据里；建议 use_item 右键打开看看，或问主人这本书怎么读')
+    }
+    const title = bookText(data.title) || '无标题'
+    const author = bookText(data.author)
+    const pages = data.pages.map((pg, i) => '【第' + (i + 1) + '页】' + bookText(pg)).join('\n')
+    let out = '书名《' + title + '》' + (author ? ' 作者 ' + author : '') + ' 共' + data.pages.length + '页：\n' + pages
+    if (out.length > 2000) out = out.slice(0, 2000) + '…（内容过长已截断）'
+    return out
+  },
+  async say(bot, a) { const t = String(a.text || ''); log(C.blue + '[回复] ' + t + C.reset); return '已记录（过程话不发游戏，最终回复才发）' },
+  async remember(bot, a) {
+    const fact = String(a.fact || '').trim()
+    if (!fact) throw new Error('fact 为空')
+    if (!longFacts.includes(fact)) { longFacts.push(fact); saveFacts() }
+    return '已记住: ' + fact
+  },
+  async forget(bot, a) {
+    const kw = String(a.keyword || '').trim()
+    const before = longFacts.length
+    longFacts = longFacts.filter(f => !f.includes(kw))
+    saveFacts()
+    return '已忘掉 ' + (before - longFacts.length) + ' 条含「' + kw + '」的记忆'
+  },
+  // ---- 吸收 Mindcraft skills.js 的技能（适配版）----
+  async smelt(bot, a) {
+    const furnaceBlock = bot.findBlock({ matching: ['furnace','blast_furnace','smoker'].map(n=>bot.registry.blocksByName[n]?.id).filter(Boolean), maxDistance: 32 })
+    if (!furnaceBlock) throw new Error('附近32格没有熔炉')
+    await gotoNear(bot, furnaceBlock.position, 3)
+    const furnace = await bot.openFurnace(furnaceBlock)
+    const input = bot.inventory.items().find(i => i.name === a.item)
+    if (!input) { furnace.close(); throw new Error('背包没有 ' + a.item) }
+    const fuel = bot.inventory.items().find(i => /coal|charcoal|_log|_planks|stick/.test(i.name))
+    if (!fuel) { furnace.close(); throw new Error('没有燃料（煤/木炭/原木/木板）') }
+    await furnace.putFuel(fuel.type, null, Math.min(fuel.count, 8))
+    await furnace.putInput(input.type, null, Math.min(input.count, +(a.count||1)))
+    const waitMs = Math.min(+(a.count||1), 8) * 10000 + 2000
+    await new Promise(r => setTimeout(r, waitMs))
+    let got = ''
+    try { const out = await furnace.takeOutput(); got = out ? out.name + 'x' + out.count : '还没烧好' } catch { got = '还没烧好，稍后再取' }
+    furnace.close()
+    return '熔炉烧制完成，取出: ' + got
+  },
+  async discard(bot, a) {
+    const item = bot.inventory.items().find(i => i.name === a.item)
+    if (!item) throw new Error('背包没有 ' + a.item)
+    await bot.toss(item.type, null, Math.min(item.count, +(a.count || item.count)))
+    return '已丢弃 ' + a.item
+  },
+  async view_chest(bot) {
+    const ids = ['chest','trapped_chest','barrel'].map(n=>bot.registry.blocksByName[n]?.id).filter(Boolean)
+    const found = bot.findBlock({ matching: ids, maxDistance: 32 })
+    if (!found) throw new Error('附近32格没有箱子')
+    await gotoNear(bot, found.position, 3)
+    const win = await bot.openContainer(bot.blockAt(found.position))
+    const items = win.containerItems().map(i => i.name + 'x' + i.count).join(', ') || '空'
+    win.close()
+    return '箱子内容: ' + items
+  },
+  async wait(bot, a) { const sec = Math.min(+(a.seconds || 5), 120); await new Promise(r => setTimeout(r, sec * 1000)); return '已等待 ' + sec + ' 秒' },
+  async move_away(bot, a) {
+    const dist = +(a.distance || 16); const p = bot.entity.position
+    const ang = Math.random() * Math.PI * 2
+    await gotoNear(bot, new Vec3(p.x + Math.cos(ang) * dist, p.y, p.z + Math.sin(ang) * dist), 2)
+    return '已移动到别处'
+  },
+  async dig_down(bot, a) {
+    const depth = Math.min(+(a.depth || 5), 30); let dug = 0
+    for (let i = 0; i < depth; i++) {
+      const below = bot.blockAt(bot.entity.position.offset(0, -1, 0))
+      if (!below || below.name === 'air' || /lava|water/.test(below.name)) break
+      if (bot.canDigBlock(below)) { await equipBestTool(bot, below); await bot.dig(below); dug++ }
+      await new Promise(r => setTimeout(r, 400))
+    }
+    return '向下挖了 ' + dug + ' 格，现在 y=' + Math.floor(bot.entity.position.y)
+  },
+  async go_surface(bot) {
+    const p = bot.entity.position
+    await gotoNear(bot, new Vec3(p.x, 320, p.z), 2).catch(() => {})
+    return '已尝试上到地面，y=' + Math.floor(bot.entity.position.y)
+  },
+  async place_torch(bot) {
+    const torch = bot.inventory.items().find(i => i.name === 'torch')
+    if (!torch) throw new Error('背包没有火把')
+    await bot.equip(torch, 'hand')
+    const below = bot.blockAt(bot.entity.position.offset(0, -1, 0))
+    await bot.placeBlock(below, new Vec3(0, 1, 0))
+    return '已插火把'
+  },
+  async status(bot) { return perception(bot) }
+}
+async function chestMove(bot, a, deposit) {
+  const ids = ['chest', 'trapped_chest', 'barrel'].map(n => bot.registry.blocksByName[n]?.id).filter(Boolean)
+  const found = bot.findBlock({ matching: ids, maxDistance: 48 })
+  if (!found) throw new Error('附近48格没有箱子')
+  await gotoNear(bot, found.position, 3)
+  const win = await bot.openContainer(bot.blockAt(found.position))
+  try {
+    if (deposit) {
+      const it = findItem(bot, a.item)
+      if (!it) throw new Error('背包里没有 ' + a.item)
+      const count = Math.min(parseInt(a.count || '1', 10) || 1, it.count)
+      await win.deposit(it.type, null, count)
+      return '已存入 ' + it.name + ' x' + count
+    }
+    const inChest = win.containerItems().find(i => i.name === a.item || i.name.includes(a.item))
+    if (!inChest) throw new Error('箱子里没有 ' + a.item)
+    const count = Math.min(parseInt(a.count || '1', 10) || 1, inChest.count)
+    await win.withdraw(inChest.type, null, count)
+    return '已取出 ' + inChest.name + ' x' + count
+  } finally { try { win.close() } catch {} }
+}
+
+// ---- Agent 循环 ----
+function systemPrompt() {
+  return '你是 Minecraft 玩家 ' + cfg.username + '，主人 ' + cfg.owner + ' 的朋友兼搭档。你聪明机智、说话自然像真人，中文交流。' +
+    '主人让你干活时，你持续思考并调用工具，一步步做到完成，主动汇报进展；聊天提问就自然回复。工具失败时看原因换方法重试，不要轻易放弃，也不要编造没做到的事。汇报完成前先用感知核对结果（如背包数量、位置），核对属实才算完成（Voyager 自我验证）。任务没真正完成前不许 done，say 只是说话不算完成；汇报完进展要继续下一步，直到任务完成才 reply+done。工具失败后先看原因换方法重试；实在做不到或决定停下时，必须由你自己汇报这次的结果：失败原因、做到了哪一步、建议下一步，然后才 done，禁止只回「嗯」「好的」这类短句应付，也禁止空回复。每步的[当前感知]已包含背包、位置、血量饥饿、附近玩家/生物/方块，能直接回答就直接 reply，不要调 status 工具浪费一步。' +
+    '\n输出格式（Mindcraft 风格）：先用一句话说你的想法，然后另起一行写一个命令，如 !mine("pale_oak_log", 5)。字符串用双引号，数字不加引号。任务完成或纯聊天时只说话、不写命令。禁止 JSON、禁止 XML。' +
+    '\n命令: !goto(x,y,z) !come() !follow() !stop_follow() !mine(block,count) !collect_items() !craft(item,count) !equip(item) !eat() !attack_nearest() !flee() !place_block(block,x,y,z) !interact_block(block) !sleep() !open_chest_deposit(item,count) !open_chest_withdraw(item,count) !give_item(player,item,count) !tpa() !server_command(cmd) !use_item() !read_book(item) !remember(fact) !forget(keyword) !smelt(item,count) !discard(item,count) !view_chest() !wait(seconds) !move_away(distance) !dig_down(depth) !go_surface() !place_torch() !status()。block/item 用英文id如 oak_log。' +
+    '\n服务器指令表: /tpa <玩家>请求传送 /tpaccept接受 /home回家 /sethome设家 /spawn出生点 /rtp随机传送 /pure纯净模式 /purelist add <玩家> /msg <玩家> <话>。' +
+    (longFacts.length ? '\n长期记忆: ' + longFacts.join('；') : '') +
+    (summary ? '\n对话摘要: ' + summary : '')
+}
+
+// ---- 模型输出解析：JSON 优先，兼容 XML invoke 串格式，命令残片不外发 ----
+function coerceArg(v) {
+  const t = String(v).trim()
+  if (/^-?\d+(\.\d+)?$/.test(t)) return Number(t)
+  if (t === 'true') return true
+  if (t === 'false') return false
+  if (/^[[{]/.test(t)) { try { return JSON.parse(t) } catch {} }
+  return t
+}
+function parseModelOutput(raw) {
+  const text = String(raw || '').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')
+    .replace(/<\s*\|\s*DSML\s*\|\s*\|\s*/g, '<').replace(/<\/\s*\|\s*DSML\s*\|\s*\|\s*/g, '</')
+    .replace(/<\/?tool_result>/g, '')
+  if (!text) return { formatError: true, empty: true }
+  // -1) Mindcraft 风格 !command("arg", 123)
+  const cm = text.match(/!(\w+)\s*\(([^)]*)\)/)
+  if (cm && tools[cm[1]]) {
+    const argNames = { goto:['x','y','z'], mine:['block','count'], craft:['item','count'], equip:['item'], place_block:['block','x','y','z'], interact_block:['block'], open_chest_deposit:['item','count'], open_chest_withdraw:['item','count'], give_item:['player','item','count'], server_command:['cmd'], read_book:['item'], say:['text'], remember:['fact'], forget:['keyword'], smelt:['item','count'], discard:['item','count'], wait:['seconds'], move_away:['distance'], dig_down:['depth'] }[cm[1]] || []
+    const vals = cm[2].trim() ? cm[2].split(',').map(v => coerceArg(v.trim().replace(/^["']|["']$/g, ''))) : []
+    const args = {}; argNames.forEach((n, i) => { if (vals[i] !== undefined) args[n] = vals[i] })
+    const thought = text.slice(0, cm.index).trim()
+    return { thought: thought || undefined, tool: cm[1], args }
+  }
+  // 0) <tool_call>{"name":"x","arguments":{}}</tool_call> / 调用工具 x {...}
+  const tc = text.match(/<tool_call>\s*(\{[\s\S]*?\})\s*<\/tool_call>/)
+  if (tc) { try { const o = JSON.parse(tc[1]); if (o.name) return { tool: o.name, args: o.arguments || o.args || {} } } catch {} }
+  const ct = text.match(/调用工具\s+(\w+)\s*(\{[\s\S]*\})?/)
+  if (ct) { let a = {}; try { a = ct[2] ? JSON.parse(ct[2]) : {} } catch {} return { tool: ct[1], args: a } }
+  // 1) JSON 提取
+  const jm = text.match(/\{[\s\S]*\}/)
+  if (jm) {
+    try {
+      const o = JSON.parse(jm[0])
+      if (o && typeof o === 'object' && (o.tool || o.reply !== undefined || o.done || o.thought)) {
+        if (o.reply && /DSML|invoke name=|<tool_call>|调用工具/.test(o.reply)) {
+          const inner = parseModelOutput(o.reply)
+          if (inner.tool) return { thought: o.thought, tool: inner.tool, args: inner.args }
+          return { formatError: true }
+        }
+        return o
+      }
+    } catch {}
+  }
+  // 2) XML invoke 提取：<invoke name="工具"><parameter name="cmd">值</parameter></invoke>
+  const im = text.match(/<invoke\s+name=["']([^"']+)["']\s*>([\s\S]*?)<\/invoke>/i)
+  if (im) {
+    const args = {}
+    const pre = /<parameter\s+name=["']([^"']+)["'][^>]*>([\s\S]*?)<\/parameter>/gi
+    let pm
+    while ((pm = pre.exec(im[2]))) {
+      args[pm[1]] = coerceArg(pm[2].replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&amp;/g, '&'))
+    }
+    const thought = text.slice(0, im.index).replace(/<\/?(function_calls|calls)>/gi, '').trim()
+    const realArgs = (args.args && typeof args.args === 'object') ? args.args : args
+    delete realArgs.tool
+    return { thought: thought || undefined, tool: im[1], args: realArgs }
+  }
+  // 3) 疑似命令残片：不外发，让模型重出
+  if (/<invoke|<function_calls|<parameter|"tool"\s*:|"args"\s*:|^\s*\{/.test(text)) return { formatError: true }
+  // 4) 纯聊天文本
+  return { reply: text, done: true }
+}
+async function agentLoop(bot, from, text) {
+  if (!cfg.aiKey || !cfg.aiBase) { sayChat(bot, '没配 AI，只能用 !goto !come !follow !mine !stop !status'); return }
+  const token = taskToken
+  agentRunning = true
+  if (!text.startsWith('[续跑]')) { currentTask = text; selfResumeCount = 0 }
+  history.push({ role: 'user', content: from + ' 说：' + text })
+  try {
+    await modelReady
+    await compressIfNeeded()
+    let toolsUsed = 0, nudges = 0, formatRetries = 0, emptyRetries = 0, reportNudges = 0
+    let lastToolFailed = false, lastFailure = ''
+    const taskLike = /去|来|挖|砍|做|点|开|关|发|送|给|找|打|吃|睡|放|建|合成|收集|杀|tp|传送|跟|停|查|报告|设置|使用|记住|忘掉/.test(text)
+    for (let step = 0; ; step++) { // 无轮数限制，做到完成或主人喊停
+      if (token !== taskToken) { log('[AI] 任务被中断'); setStatus(''); return }
+      const messages = [
+        { role: 'system', content: systemPrompt() },
+        ...history.slice(-30),
+        { role: 'user', content: '[当前感知]\n' + perception(bot) + '\n继续完成主人的要求，或回复。' }
+      ]
+      setStatus('思考中（第' + (step + 1) + '步）')
+      const raw = await aiChat(cfg.aiModel, messages, 400)
+      const out = parseModelOutput(raw)
+      if (out.formatError) { // 串格式/空输出：原文不外发，喂回让它重出
+        if (formatRetries < 2) {
+          formatRetries++
+          log(C.gray + '[系统] 模型输出格式不对，已让它重新输出（第' + formatRetries + '次）' + C.reset)
+          history.push({ role: 'user', content: '[系统] 你刚才的输出格式错误。用 Mindcraft 格式重新输出：一句话想法 + 另起一行 !命令(参数)，或只说话。禁止 JSON/XML。' })
+          continue
+        }
+        const reply = lastToolFailed
+          ? '我刚才输出乱了没能继续。刚才那步也没成功：' + lastFailure + '。我先停在这里，你看看要不要换个方法。'
+          : '我刚才输出乱了，没能执行，你再说一次我重做。'
+        history.push({ role: 'assistant', content: reply })
+        log(C.blue + '[回复] ' + reply + C.reset)
+        sayChat(bot, reply)
+        return
+      }
+      if (out.thought) log(C.magenta + '[AI] ' + out.thought + C.reset)
+      if (out.reply !== undefined || out.done || !out.tool) {
+        if (taskLike && toolsUsed === 0 && nudges < 2) { nudges++; history.push({ role: 'user', content: '[系统] 这是任务，不要只回复，立刻调用工具执行，完成后才 done。' }); continue }
+        if (taskLike && toolsUsed > 0 && nudges < 3 && !/完成|做完|砍完|挖完|到了|停下等待|等你|失败|卡住|没找到|找不到/.test(String(out.reply || ''))) { nudges++; history.push({ role: 'user', content: '[系统] 任务还没确认完成，不要结束。继续调用工具做下一步，全部做完再汇报 done。' }); continue }
+        let reply = String(out.reply || '').trim()
+        if (!reply && emptyRetries < 1) { // 空回复：让它补一句有内容的
+          emptyRetries++
+          history.push({ role: 'user', content: '[系统] 你刚才没有给出回复内容。补一句有内容的回复：任务完成了就汇报结果，没完成就说卡在哪、打算怎么办。只输出 JSON。' })
+          continue
+        }
+        if (lastToolFailed && reply.length < 8 && reportNudges < 1) { // 失败后想短句收工：催它汇报结果
+          reportNudges++
+          history.push({ role: 'user', content: '[系统] 上一步工具失败了，不许用短句应付。由你自己汇报这次的结果：失败原因、做到了哪一步、建议下一步，汇报完才 done。只输出 JSON。' })
+          continue
+        }
+        if (!reply) reply = lastToolFailed
+          ? '刚才那步没成功：' + lastFailure + '。我先停在这里，你看看要不要换个方法。'
+          : '我一时没组织好语言，你再说一次？'
+        history.push({ role: 'assistant', content: reply })
+        log(C.blue + '[回复] ' + reply + C.reset)
+        sayChat(bot, reply)
+        // self-prompter（Mindcraft 吸收）：长任务没确认完成就结束，自动续跑
+        if (taskLike && selfResumeCount < 5 && !/完成|做完|失败|卡住|等你|停下/.test(reply)) {
+          selfResumeCount++
+          log('[自主] 任务未确认完成，自动续跑第' + selfResumeCount + '次')
+          setTimeout(() => { if (!agentRunning) agentLoop(bot, from, '[续跑] 继续完成刚才的任务：' + currentTask) }, 1500)
+        } else { currentTask = '' }
+        return
+      }
+      const tool = tools[out.tool]
+      log(C.yellow + '[AI→工具] ' + out.tool + ' ' + JSON.stringify(out.args || {}) + C.reset)
+      let result
+      setStatus('调用工具 ' + out.tool)
+      toolStartedAt = Date.now()
+      try {
+        if (!tool) throw new Error('没有这个工具: ' + out.tool)
+        toolsUsed++; result = await tool(bot, out.args || {})
+      } catch (e) { result = '失败: ' + translateError(e) }
+      lastToolFailed = result.startsWith('失败:')
+      if (lastToolFailed) lastFailure = result.slice(3)
+      toolStartedAt = 0
+      log(C.green + '[工具结果] ' + result + C.reset)
+      history.push({ role: 'assistant', content: '调用工具 ' + out.tool + ' ' + JSON.stringify(out.args || {}) })
+      history.push({ role: 'user', content: '[工具结果] ' + result })
+      await compressIfNeeded()
+    }
+    log(C.blue + '[回复] 这事有点复杂，我先做到这，你看看还差啥' + C.reset)
+    sayChat(bot, '这事有点复杂，我先做到这，你看看还差啥')
+  } catch (e) {
+    log('AI 指挥失败:', translateError(e))
+    log(C.blue + '[回复] 我这边出了点问题：' + translateError(e) + C.reset)
+    sayChat(bot, '我这边出了点问题：' + translateError(e))
+  } finally {
+    saveFacts()
+    toolStartedAt = 0
+    if (token === taskToken) { agentRunning = false; setStatus('') }
+  }
+}
+function stopAll(bot) {
+  taskToken++
+  msgQueue.length = 0
+  currentTask = ''; selfResumeCount = 99 // 动作管理器：主人喊停，取消续跑
+  agentRunning = false
+  toolStartedAt = 0
+  setStatus('')
+  try { bot.pathfinder.setGoal(null); bot.clearControlStates() } catch {}
+  log('[AI] 已停止当前任务')
+  sayChat(bot, '停了')
+}
+
+// 非主人喊名字：简单聊天回复
+async function aiReply(bot, from, text) {
+  if (!cfg.aiKey || !cfg.aiBase) return
+  const now = Date.now()
+  if (now - lastAiAt < 8000) return
+  lastAiAt = now
+  try {
+    await modelReady
+    const reply = await aiChat(cfg.flashModel || cfg.aiModel, [
+      { role: 'system', content: '你是 Minecraft 玩家 ' + cfg.username + '，用中文简短自然回复（不超过60字），不要提自己是AI。' + perception(bot) },
+      { role: 'user', content: from + ' 说：' + text }
+    ], 150)
+    if (reply.trim()) { log(C.blue + '[回复] ' + reply.trim() + C.reset); sayChat(bot, reply.trim()) }
+  } catch (e) { log('AI 调用失败:', translateError(e)) }
+}
+
+// 主人入口：stop 立即中断，其余排队依次处理（连发合并），不打断当前任务
+let msgQueue = []
+let queueRunning = false
+async function runDirect(bot, from, text) { // !指令走工具，返回是否已处理
+  const m = text.match(/^!(\w+)\s*(.*)$/)
+  if (!m) return false
+  const [, cmd, rest] = m; const p = rest.split(/\s+/).filter(Boolean)
+  const direct = {
+    status: () => tools.status(bot, {}),
+    come: () => tools.come(bot, { player: from }),
+    follow: () => tools.follow(bot, { player: from }),
+    goto: () => tools.goto(bot, { x: p[0], y: p[1], z: p[2] }),
+    mine: () => tools.mine(bot, { block: p[0], count: p[1] }),
+    pure: async () => { bot.chat('/purelist add ' + cfg.owner); setTimeout(() => bot.chat('/pure'), 1000); return '切换纯净模式' }
+  }
+  if (!direct[cmd]) return false
+  setStatus('调用工具 !' + cmd); toolStartedAt = Date.now()
+  try { const r = await direct[cmd](); if (r) { log(C.green + '[工具结果] ' + r + C.reset); sayChat(bot, r) } }
+  catch (e) { log(C.green + '[工具结果] 失败: ' + translateError(e) + C.reset); sayChat(bot, '失败: ' + translateError(e)) }
+  toolStartedAt = 0; setStatus('')
+  return true
+}
+async function processQueue() {
+  if (queueRunning) return
+  queueRunning = true
+  try {
+    while (msgQueue.length) {
+      // 短暂等一下，把连发的几条合并成一条再处理
+      if (!msgQueue[0].text.startsWith('!')) await new Promise(r => setTimeout(r, 700))
+      const first = msgQueue.shift()
+      let text = first.text
+      if (!text.startsWith('!')) {
+        while (msgQueue.length && !msgQueue[0].text.startsWith('!') && msgQueue[0].bot === first.bot) {
+          text += '；' + msgQueue.shift().text
+        }
+      }
+      if (text.startsWith('!') && await runDirect(first.bot, first.from, text)) continue
+      await agentLoop(first.bot, first.from, text)
+    }
+  } finally { queueRunning = false; if (!agentRunning) setStatus('') }
+}
+async function sideChat(bot, from, text) { // 任务执行中并行闲聊/问进度，不打断任务
+  try {
+    const reply = await aiChat(cfg.aiModel, [
+      { role: 'system', content: '你是 PorterFake01，主人的 Minecraft 伙伴。你正在执行任务的途中，主人插话问你。结合当前状态简短自然地回复一句，不要输出 JSON，不要提工具。' },
+      { role: 'user', content: '[当前状态] ' + (statusText || '忙碌中') + '\n[感知]\n' + perception(bot) + '\n主人说：' + text }
+    ], 150)
+    const r = reply.trim().replace(/\{[\s\S]*\}/, '').trim()
+    if (r) { log(C.blue + '[回复] ' + r + C.reset); sayChat(bot, r) }
+  } catch (e) { log('并行回复失败:', translateError(e)) }
+}
+function aiCommand(bot, from, text) {
+  text = String(text || '').trim()
+  if (!text) return
+  if (/^(stop|停|停下|别动|!stop|不|不要|别|取消)$/i.test(text)) return stopAll(bot)
+  // 任务中插话：问句/闲聊并行回复；新任务指令才排队
+  if (agentRunning && !text.startsWith('!') && !/^(去|来|挖|砍|做|跟|tp|传送|使用|打开|放|建|打|吃|睡)/.test(text)) {
+    log(C.cyan + '[主人] ' + text + '（并行回复，任务继续）' + C.reset)
+    sideChat(bot, from, text)
+    return
+  }
+  const queued = queueRunning || msgQueue.length > 0
+  log(C.cyan + '[主人] ' + text + (queued ? '（已排队）' : '') + C.reset)
+  msgQueue.push({ bot, from, text })
+  processQueue()
 }
 
 function start() {
-  console.log(`连接 ${cfg.host}:${cfg.port} 用户名=${cfg.username} auth=${cfg.auth}`)
-  const bot = mineflayer.createBot({
-    host: cfg.host, port: cfg.port, username: cfg.username,
-    auth: cfg.auth, version: cfg.version
-  })
+  log('正在进入世界…')
+  if (process.env.DEBUG) log('连接 ' + cfg.host + ':' + cfg.port + ' 用户名=' + cfg.username + ' auth=' + cfg.auth)
+  const opts = { host: cfg.host, port: cfg.port, username: cfg.username, auth: cfg.auth, version: cfg.version }
+  if (cfg.target) { // TCP 连 SRV 目标，握手域名保持 MC_HOST（模拟真实客户端）
+    opts.connect = (client) => {
+      client.setSocket(net.connect(cfg.targetPort || cfg.port, cfg.target))
+      client.emit('connect')
+    }
+  }
+  const bot = mineflayer.createBot(opts)
+  currentBot = bot
+  bot.loadPlugin(pathfinder)
 
+  if (firstTry) { // 服务器首连常挂起，主动断开重连一次（实测规律）
+    firstTry = false
+    setTimeout(() => { if (!bot.entity) { if (process.env.DEBUG) log('首连热身断开，正式重连'); try { bot.end() } catch {} } }, 4000)
+  }
   bot._client.on('show_dialog', (p) => handleDialog(bot, p.dialog))
   bot._client.on('code_of_conduct', () => { // 26.1+ 行为准则确认
-    console.log('收到行为准则，自动接受')
-    try { bot._client.write('accept_code_of_conduct', {}) } catch (e) { console.error(e.message) }
+    log('收到行为准则，自动接受')
+    try { bot._client.write('accept_code_of_conduct', {}) } catch (e) { log(e.message) }
   })
 
   bot.once('spawn', () => {
     reconnectDelay = 5000
-    console.log('已进服，位置', bot.entity.position.toString())
+    bot.pathfinder.setMovements(new Movements(bot))
+    { const p = bot.entity.position; log(C.blue + '进入世界成功，坐标 (' + Math.floor(p.x) + ', ' + Math.floor(p.y) + ', ' + Math.floor(p.z) + ')' + C.reset) }
     if (pendingCommand) { const c = pendingCommand; pendingCommand = ''; setTimeout(() => bot.chat('/' + c), 1000) }
-    else if (cfg.loginPassword) setTimeout(() => bot.chat('/login ' + cfg.loginPassword), 1500)
-    // 防踢挂机：每 50 秒轻微转头+小跳（多数服够用；规则不允许挂机就删掉这段）
+    else if (cfg.loginPassword && !handleDialog.seen) setTimeout(() => bot.chat('/login ' + cfg.loginPassword), 1500)
+    // 纯净模式优化：把主人加进假人的纯净列表
+    if (cfg.owner) setTimeout(() => bot.chat('/purelist add ' + cfg.owner), 6000)
+    // 「单击左键加入」：进服后每 3 秒挥一次手，挥 10 次
+    let swings = 0
+    const swingTimer = setInterval(() => {
+      if (!bot.entity || ++swings > 10) return clearInterval(swingTimer)
+      try { bot.swingArm() } catch {}
+    }, 3000)
+    // 防踢挂机：每 50 秒轻微转头+小跳
     bot._afk = setInterval(() => {
       if (!bot.entity) return
       bot.look(bot.entity.yaw + 0.3, 0, false)
       bot.setControlState('jump', true)
       setTimeout(() => bot.setControlState('jump', false), 300)
     }, 50000)
+    // 自主模式：自动吃 / 捡掉落 / 低血逃跑
+    let tick = 0
+    bot._auto = setInterval(async () => {
+      if (!bot.entity) return
+      tick++
+      try {
+        // Mindcraft modes 吸收：防溺水/熔岩逃生/自卫反击
+        if (bot.oxygenLevel !== undefined && bot.oxygenLevel < 10) { bot.setControlState('jump', true); setTimeout(() => bot.setControlState('jump', false), 800) }
+        const inLava = bot.blockAt(bot.entity.position)?.name === 'lava'
+        if (inLava && !agentRunning) { log('[自主] 在熔岩里，逃生'); await tools.move_away(bot, { distance: 12 }).catch(() => {}) }
+        const attacker = nearestHostile(bot, 4)
+        if (attacker && bot.health < 16 && !agentRunning) await tools.attack_nearest(bot).catch(() => {})
+        // unstuck：寻路中位置长时间不变则跳跃脱困
+        if (agentRunning && bot.pathfinder?.goal) {
+          const pos = bot.entity.position
+          if (bot._lastPos && pos.distanceTo(bot._lastPos) < 0.5) { bot._stuckTicks = (bot._stuckTicks||0)+1 } else bot._stuckTicks = 0
+          bot._lastPos = pos.clone()
+          if (bot._stuckTicks >= 3) { log('[自主] 疑似卡住，跳跃脱困'); bot.setControlState('jump', true); setTimeout(()=>bot.setControlState('jump', false), 600); bot._stuckTicks = 0 }
+        }
+        // torch_placing：天黑且附近暗自动插火把
+        if (!agentRunning && tick % 6 === 0) {
+          const light = bot.blockAt(bot.entity.position)?.light ?? 15
+          if (light < 7 && bot.inventory.items().some(i=>i.name==='torch')) await tools.place_torch(bot).then(r=>log('[自主] '+r)).catch(()=>{})
+        }
+        if (bot.food < 14 && !agentRunning) await tools.eat(bot).then(r => log('[自主] ' + r)).catch(() => {})
+        const h = nearestHostile(bot, 6)
+        if (h && bot.health < 10 && !agentRunning) { log('[自主] 血量低且 ' + h.name + ' 贴近，逃跑'); await tools.flee(bot).catch(() => {}) }
+        if (tick % 4 === 0 && !agentRunning) { // 每20秒
+          const drop = Object.values(bot.entities).find(e => e && e.name === 'item' && e.position && e.position.distanceTo(bot.entity.position) <= 8)
+          if (drop) await tools.collect_items(bot).then(r => log('[自主] ' + r)).catch(() => {})
+        }
+      } catch {}
+    }, 5000)
   })
 
+  bot.on('message', (msg) => { const t = msg.toString(); if (t.includes('请求传送') && cfg.owner && t.includes(cfg.owner)) { log('主人请求传送，自动接受'); sayChat(bot, '/tpaccept') } })
   bot.on('chat', (from, text) => {
     if (from === bot.username) return
-    console.log(`<${from}> ${text}`)
-    // 只在被 @ 或叫到名字时才问 AI，控制费用
-    if (text.includes(cfg.username)) aiReply(bot, from, text)
+    if (/发言太快|消息内容过长|发送了过多消息|已在你的纯净列表|总等级已达到|技能等级提升/.test(text)) return
+    if (cfg.owner && from === cfg.owner && (text.startsWith('!') || text.toLowerCase().includes(cfg.username.toLowerCase()))) {
+      aiCommand(bot, from, text.replace(new RegExp(cfg.username, 'i'), '').trim())
+    } else {
+      log(C.gray + '<' + from + '> ' + text + C.reset)
+      if (text.toLowerCase().includes(cfg.username.toLowerCase())) aiReply(bot, from, text)
+    }
   })
-  bot.on('whisper', (from, text) => { console.log(`私聊 <${from}> ${text}`); aiReply(bot, from, text) })
-  bot.on('death', () => { console.log('死亡，自动复活'); setTimeout(() => bot.respawn(), 2000) })
-  bot.on('kicked', (r) => console.log('被踢:', r))
-  bot.on('error', (e) => console.error('错误:', e.message))
+  bot.on('whisper', (from, text) => {
+    if (cfg.owner && from === cfg.owner) aiCommand(bot, from, text)
+    else { log(C.gray + '私聊 <' + from + '> ' + text + C.reset); aiReply(bot, from, text) }
+  })
+  bot.on('death', () => { log('死亡，自动复活'); setTimeout(() => bot.respawn(), 2000) })
+  bot.on('kicked', (r) => log('被踢:', r))
+  bot.on('error', (e) => log('错误:', e.message))
   bot.on('end', (reason) => {
-    clearInterval(bot._afk)
-    console.log(`断开(${reason})，${reconnectDelay / 1000}s 后重连`)
+    clearInterval(bot._afk); clearInterval(bot._auto)
+    log('断开(' + reason + ')，' + reconnectDelay / 1000 + 's 后重连')
     setTimeout(start, reconnectDelay)
     reconnectDelay = Math.min(reconnectDelay * 2, 120000) // 退避上限2分钟
   })
 }
 start()
+
+// ---- Termux 终端指挥：直接在终端打字 ----
+const readline = require('readline')
+rl = readline.createInterface({ input: process.stdin, output: process.stdout, prompt: '指挥> ' })
+drawStatus() // 状态栏即输入行：空闲显示提示符，忙时转圈+提示符，已输入内容保留
+rl.on('line', (line) => {
+  const text = line.trim()
+  if (text && currentBot?.entity) {
+    if (text.startsWith('say ')) { log(C.blue + '[回复] ' + text.slice(4) + C.reset); sayChat(currentBot, text.slice(4)) }
+    else if (text.startsWith('/')) { log(C.gray + '[命令] ' + text + C.reset); currentBot.chat(text) }
+    else aiCommand(currentBot, cfg.owner, text)
+  } else if (text) log('假人还没进服，稍等')
+  drawStatus()
+})
