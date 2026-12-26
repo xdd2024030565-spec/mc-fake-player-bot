@@ -136,15 +136,56 @@ function saveFacts() { try { fs.writeFileSync(memPath, JSON.stringify({ facts: l
 // ---- 对话历史 + 上下文压缩 ----
 let history = savedHistory.filter(h => !/调用工具|<tool_call>|DSML|invoke name=/.test(h.content || '')) // 重启恢复，过滤工具残片防模仿
 let summary = savedSummary
+// 有界执行（吸收 Cairn/Clotho 的 watchdog 思路）：AI 请求和工具调用都不许无限挂起，
+// 超时就报错回喂模型换方法，长任务不会卡死在一步上。
 async function aiChat(model, messages, maxTokens) {
-  const res = await fetch(cfg.aiBase + '/chat/completions', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + cfg.aiKey },
-    body: JSON.stringify({ model, messages, max_tokens: maxTokens || 400 })
-  })
-  const data = await res.json()
-  if (data?.error) throw new Error(data.error.message || JSON.stringify(data.error))
-  return data?.choices?.[0]?.message?.content || ''
+  let lastErr
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt) await new Promise(r => setTimeout(r, attempt * 3000)) // 退避 3s/6s
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => ctrl.abort(), 45000)
+    try {
+      const res = await fetch(cfg.aiBase + '/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + cfg.aiKey },
+        body: JSON.stringify({ model, messages, max_tokens: maxTokens || 400 }),
+        signal: ctrl.signal
+      })
+      const data = await res.json().catch(() => null)
+      if (res.ok && !data?.error) return data?.choices?.[0]?.message?.content || ''
+      const msg = data?.error?.message || ('HTTP ' + res.status)
+      lastErr = new Error(msg)
+      if (res.status !== 429 && res.status < 500) throw lastErr // 4xx 不重试
+      log('[AI] 请求失败(' + msg + ')，重试中 ' + (attempt + 1) + '/3')
+    } catch (e) {
+      if (e === lastErr) throw e
+      lastErr = e.name === 'AbortError' ? new Error('AI 请求超时(45s)') : e
+      log('[AI] 请求异常(' + lastErr.message + ')，重试中 ' + (attempt + 1) + '/3')
+    } finally { clearTimeout(timer) }
+  }
+  throw lastErr
+}
+function toolTimeoutMs(name, a) {
+  a = a || {}
+  if (name === 'wait') return (Math.min(+a.seconds || 5, 120) + 15) * 1000
+  if (name === 'smelt') return 180000
+  if (name === 'mine') return Math.min(60000 + (Math.min(parseInt(a.count || '1', 10) || 1, 64)) * 40000, 900000)
+  if (name === 'dig_down') return 60000 + Math.min(+a.depth || 5, 30) * 20000
+  if (['goto', 'come', 'move_away', 'go_surface', 'flee', 'collect_items'].includes(name)) return 180000
+  return 90000
+}
+async function runToolWithWatchdog(bot, name, fn, args) {
+  const ms = toolTimeoutMs(name, args)
+  let timer
+  try {
+    return await Promise.race([
+      fn(),
+      new Promise((_, reject) => { timer = setTimeout(() => {
+        try { bot.pathfinder.setGoal(null); bot.clearControlStates() } catch {}
+        reject(new Error(name + ' 执行超时(' + Math.round(ms / 1000) + 's)已强制中断，换个方法或先确认位置再重试'))
+      }, ms) })
+    ])
+  } finally { clearTimeout(timer) }
 }
 async function compressIfNeeded() {
   const total = history.reduce((n, m) => n + m.content.length, 0) + summary.length
@@ -700,7 +741,7 @@ async function agentLoop(bot, from, text) {
     await modelReady
     await compressIfNeeded()
     let toolsUsed = 0, nudges = 0, formatRetries = 0, emptyRetries = 0, reportNudges = 0
-    let lastToolFailed = false, lastFailure = ''
+    let lastToolFailed = false, lastFailure = '', lastToolSig = '', failStreak = 0
     const taskLike = /去|来|挖|砍|做|点|开|关|发|送|给|找|打|吃|睡|放|建|合成|收集|杀|tp|传送|跟|停|查|报告|设置|使用|记住|忘掉/.test(text)
     for (let step = 0; ; step++) { // 无轮数限制，做到完成或主人喊停
       if (token !== taskToken) { log('[AI] 任务被中断'); setStatus(''); return }
@@ -763,14 +804,18 @@ async function agentLoop(bot, from, text) {
       toolStartedAt = Date.now()
       try {
         if (!tool) throw new Error('没有这个工具: ' + out.tool)
-        toolsUsed++; result = await tool(bot, out.args || {})
+        toolsUsed++; result = await runToolWithWatchdog(bot, out.tool, () => tool(bot, out.args || {}), out.args)
       } catch (e) { result = '失败: ' + translateError(e) }
       lastToolFailed = result.startsWith('失败:')
       if (lastToolFailed) lastFailure = result.slice(3)
+      // 无进展守卫：同一工具同参数连败 3 次，禁止原样重试，逼模型换方法或汇报
+      const sig = out.tool + JSON.stringify(out.args || {})
+      failStreak = lastToolFailed && sig === lastToolSig ? failStreak + 1 : (lastToolFailed ? 1 : 0)
+      lastToolSig = sig
       toolStartedAt = 0
       log(C.green + '[工具结果] ' + result + C.reset)
       history.push({ role: 'assistant', content: '调用工具 ' + out.tool + ' ' + JSON.stringify(out.args || {}) })
-      history.push({ role: 'user', content: '[工具结果] ' + result })
+      history.push({ role: 'user', content: '[工具结果] ' + result + (failStreak >= 3 ? '\n[系统] 同一操作已连败 ' + failStreak + ' 次，禁止原样重试：换工具/换参数/先感知确认，做不到就汇报卡点。' : '') })
       await compressIfNeeded()
     }
     log(C.blue + '[回复] 这事有点复杂，我先做到这，你看看还差啥' + C.reset)
@@ -830,7 +875,7 @@ async function runDirect(bot, from, text) { // !指令走工具，返回是否�
   }
   if (!direct[cmd]) return false
   setStatus('调用工具 !' + cmd); toolStartedAt = Date.now()
-  try { const r = await direct[cmd](); if (r) { log(C.green + '[工具结果] ' + r + C.reset); sayChat(bot, r) } }
+  try { const r = await runToolWithWatchdog(bot, cmd, direct[cmd], { count: p[1] }); if (r) { log(C.green + '[工具结果] ' + r + C.reset); sayChat(bot, r) } }
   catch (e) { log(C.green + '[工具结果] 失败: ' + translateError(e) + C.reset); sayChat(bot, '失败: ' + translateError(e)) }
   toolStartedAt = 0; setStatus('')
   return true
