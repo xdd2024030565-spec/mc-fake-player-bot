@@ -291,6 +291,37 @@ async function runToolWithWatchdog(bot, name, fn, args) {
     ])
   } finally { clearTimeout(timer) }
 }
+// 世界事件收件箱（吸收 wenwen3568/dsh-minecraft-bot src/watchdog.mjs+wait.mjs：
+// 运行中不硬打断模型、事件在下一步边界注入；但等待/长工具不能堵住它等的事）：
+// 旧逻辑死亡/被传送/大掉血发生在长工具（mine 可达15分钟）期间时，agent 循环
+// 要等工具自己失败/超时才知道，期间 bot 已复活在出生点还按旧目标寻路挖矿，
+// 模型也不知道掉落物在哪。现在事件先入箱合并（同类10秒内只留最新，防刷屏），
+// 死亡/瞬移/大掉血立刻作废当前工具世代让它自退（不取消任务、不清检查点），
+// 下一步边界把事件喂给模型重新决策；被事件打断的工具不计连败/停滞。
+let pendingWorldEvents = [], lastEventInterruptAt = 0, lastHealthInterruptAt = 0
+function pushWorldEvent(kind, text, now = Date.now()) {
+  const dup = pendingWorldEvents.find(e => e.kind === kind && now - e.at < 10000)
+  if (dup) { dup.text = text; dup.at = now; return }
+  pendingWorldEvents.push({ kind, text, at: now })
+  if (pendingWorldEvents.length > 8) pendingWorldEvents.splice(0, pendingWorldEvents.length - 8)
+}
+function drainWorldEvents(now = Date.now()) {
+  const fresh = pendingWorldEvents.filter(e => now - e.at < 5 * 60000)
+  pendingWorldEvents = []
+  return fresh.map(e => e.text).join('；')
+}
+function teleportJump(trail, pos, now = Date.now()) { // 纯函数：与0.5~2秒前位置比水平瞬移距离
+  if (!pos || !Array.isArray(trail)) return 0
+  const old = [...trail].reverse().find(t => now - t.at >= 500 && now - t.at <= 2000)
+  return old ? Math.hypot(pos.x - old.x, pos.z - old.z) : 0
+}
+function interruptForWorldEvent(bot, kind, text) {
+  pushWorldEvent(kind, text)
+  lastEventInterruptAt = Date.now()
+  bot._toolGen = ++toolGen // 只作废当前工具，任务与检查点保留，下一步重决策
+  try { bot.pathfinder.setGoal(null); bot.clearControlStates(); bot.stopDigging() } catch {}
+  log('[自主] 世界事件打断当前工具：' + text)
+}
 async function compressIfNeeded() {
   const total = history.reduce((n, m) => n + m.content.length, 0) + summary.length
   if (total <= 12000 || history.length < 4) return
@@ -556,7 +587,7 @@ async function gotoNear(bot, pos, range) {
       if (attempt || token !== taskToken) { if (token === taskToken) rememberUnreachable(pos, bot.entity?.position, '寻路结束但没真正到达'); throw new Error('寻路结束但没真正到达（还差约 ' + Math.round(dist()) + ' 格），可能被堵或目标不可达；换个目标或先感知周围找路') }
       log('[寻路] 返回但未到达，自动重新寻路一次')
     } catch (e) {
-      if (token !== taskToken || toolCancelled(bot, gen)) throw new Error('已取消（喊停/超时），停止寻路') // 主人已喊停或工具已超时，不重试
+      if (token !== taskToken || toolCancelled(bot, gen)) throw new Error('已取消（喊停/超时/世界事件），停止寻路') // 主人已喊停或工具已超时，不重试
       if (!/^(STUCK|EDGE):/.test(e.message || '')) throw e
       const edge = e.message.startsWith('EDGE:')
       if (attempt) { rememberUnreachable(pos, bot.entity?.position, edge ? '前方悬崖刹停' : '重规划后仍卡住'); throw new Error(edge
@@ -644,7 +675,7 @@ const tools = {
     const keyOf = p => p.x + ',' + p.y + ',' + p.z
     const gen = bot._toolGen
     for (let i = 0; i < count && fails < 5; i++) {
-      if (toolCancelled(bot, gen)) throw new Error('已取消（喊停/超时），停止挖掘，已挖 ' + done + ' 个')
+      if (toolCancelled(bot, gen)) throw new Error('已取消（喊停/超时/世界事件），停止挖掘，已挖 ' + done + ' 个')
       const spots = bot.findBlocks({ matching: ids, maxDistance: 48, count: 16 })
       const spot = spots.find(p => !dead.has(keyOf(p)))
       if (!spot) break
@@ -664,7 +695,7 @@ const tools = {
     let n = 0; const tried = new Set()
     const gen = bot._toolGen
     for (let i = 0; i < 20; i++) {
-      if (toolCancelled(bot, gen)) throw new Error('已取消（喊停/超时），停止捡拾')
+      if (toolCancelled(bot, gen)) throw new Error('已取消（喊停/超时/世界事件），停止捡拾')
       const drop = Object.values(bot.entities).find(e => e && e.name === 'item' && e.position && !tried.has(e.id) && e.position.distanceTo(bot.entity.position) <= 16)
       if (!drop) break
       tried.add(drop.id)
@@ -714,7 +745,7 @@ const tools = {
     const t0 = Date.now()
     const gen = bot._toolGen
     while (target.isValid && Date.now() - t0 < 20000) {
-      if (toolCancelled(bot, gen)) throw new Error('已取消（喊停/超时），停止攻击')
+      if (toolCancelled(bot, gen)) throw new Error('已取消（喊停/超时/世界事件），停止攻击')
       if (target.position.distanceTo(bot.entity.position) > 3) await gotoNear(bot, target.position, 2).catch(() => {})
       await bot.lookAt(target.position.offset(0, target.height * 0.8, 0), true).catch(() => {})
       bot.attack(target)
@@ -870,7 +901,7 @@ const tools = {
     const depth = Math.min(+(a.depth || 5), 30); let dug = 0
     const gen = bot._toolGen
     for (let i = 0; i < depth; i++) {
-      if (toolCancelled(bot, gen)) throw new Error('已取消（喊停/超时），停止下挖，已挖 ' + dug + ' 格')
+      if (toolCancelled(bot, gen)) throw new Error('已取消（喊停/超时/世界事件），停止下挖，已挖 ' + dug + ' 格')
       const below = bot.blockAt(bot.entity.position.offset(0, -1, 0))
       if (!below || below.name === 'air' || /lava|water/.test(below.name)) break
       if (bot.canDigBlock(below)) { await equipBestTool(bot, below); await bot.dig(below); dug++ }
@@ -1114,6 +1145,8 @@ async function agentLoop(bot, from, text) {
       if (reflex) history.push({ role: 'user', content: '[系统] 生存反射：' + reflex + '继续原任务。' })
       const supply = supplyWatch(bot)
       if (supply) { log('[自主] 补给告警：' + supply); history.push({ role: 'user', content: '[系统] 补给告警：' + supply + '。处理完再继续原任务，不要无视。' }) }
+      const worldEv = drainWorldEvents()
+      if (worldEv) history.push({ role: 'user', content: '[系统] 世界事件（刚才工具执行期间发生）：' + worldEv + '。先按最新感知处理（死亡先确认位置与掉落物、危险先吃/逃），再决定继续原任务还是换方法，不要按事件前的位置和背包行动。' })
       if (token !== taskToken) { log('[AI] 任务被中断'); setStatus(''); return }
       const messages = [
         { role: 'system', content: systemPrompt() },
@@ -1197,30 +1230,33 @@ async function agentLoop(bot, from, text) {
       let result
       setStatus('调用工具 ' + out.tool)
       toolStartedAt = Date.now()
+      const toolStartLocal = toolStartedAt
       const invBefore = invTotal()
       try {
         if (!tool) throw new Error('没有这个工具: ' + out.tool)
         toolsUsed++; result = await runToolWithWatchdog(bot, out.tool, () => tool(bot, out.args || {}), out.args)
       } catch (e) { result = '失败: ' + translateError(e) }
-      lastToolFailed = result.startsWith('失败:')
+      const eventInterrupted = lastEventInterruptAt >= toolStartLocal && /已取消|CANCELLED/.test(result)
+      lastToolFailed = result.startsWith('失败:') && !eventInterrupted
       if (lastToolFailed) lastFailure = result.slice(3)
       else { aiResumeCount = 0; staleRejects = 0 } // 有一步真成功：接口恢复、世界稳定，续跑/过期作废额度清零
       // 无进展守卫：同一工具同参数连败 3 次，禁止原样重试，逼模型换方法或汇报
       const sig = out.tool + JSON.stringify(out.args || {})
-      failStreak = lastToolFailed && sig === lastToolSig ? failStreak + 1 : (lastToolFailed ? 1 : 0)
-      lastToolSig = sig
-      coarseFail = lastToolFailed && out.tool === coarseTool ? coarseFail + 1 : (lastToolFailed ? 1 : 0)
-      coarseTool = out.tool
+      // 被世界事件打断不是工具失败：不计连败/同类连败/错误签名/往返/停滞，防误判卡死停任务
+      failStreak = eventInterrupted ? 0 : (lastToolFailed && sig === lastToolSig ? failStreak + 1 : (lastToolFailed ? 1 : 0))
+      lastToolSig = eventInterrupted ? '' : sig
+      coarseFail = eventInterrupted ? 0 : (lastToolFailed && out.tool === coarseTool ? coarseFail + 1 : (lastToolFailed ? 1 : 0))
+      coarseTool = eventInterrupted ? '' : out.tool
       const curErrSig = lastToolFailed ? errorSignature(out.tool, result) : ''
-      errSigStreak = curErrSig && curErrSig === errSig ? errSigStreak + 1 : (curErrSig ? 1 : 0)
+      errSigStreak = eventInterrupted ? 0 : (curErrSig && curErrSig === errSig ? errSigStreak + 1 : (curErrSig ? 1 : 0))
       errSig = curErrSig
-      recentExec.push({ sig, gained: invTotal() > invBefore })
+      if (!eventInterrupted) recentExec.push({ sig, gained: invTotal() > invBefore })
       if (recentExec.length > 8) recentExec.splice(0, recentExec.length - 8)
-      const ppCycles = pingPongCycles(recentExec)
+      const ppCycles = eventInterrupted ? 0 : pingPongCycles(recentExec)
       // 停滞守卫：成功但世界状态（位置/血量/背包）没变地重复同一动作，同样是死循环（如反复 goto 同一点、collect 无掉落）
       const stallKey = sig + '@' + stateFp()
-      const stallCount = (stallSeen.get(stallKey) || 0) + 1
-      stallSeen.set(stallKey, stallCount)
+      const stallCount = eventInterrupted ? 0 : (stallSeen.get(stallKey) || 0) + 1
+      if (!eventInterrupted) stallSeen.set(stallKey, stallCount)
       if (stallSeen.size > 200) stallSeen.clear()
       toolStartedAt = 0
       if (taskLike) saveCheckpoint(out.tool + ': ' + result)
@@ -1251,7 +1287,7 @@ async function agentLoop(bot, from, text) {
         currentTask = ''; clearCheckpoint()
         return
       }
-      history.push({ role: 'user', content: '[工具结果] ' + result + (errSigStreak === 2 ? '\n[系统] 同一工具已两次报同一个错误，换坐标/换参数没用：先补前置条件（缺工具就先合成、不可达就换区域）或换完全不同的工具，再失败一次我会停下汇报。' : '') + (failStreak >= 3 ? '\n[系统] 同一操作已连败 ' + failStreak + ' 次，禁止原样重试：换工具/换参数/先感知确认，做不到就汇报卡点。' : '') + (coarseFail >= 4 && failStreak < 3 ? '\n[系统] 同类动作 ' + out.tool + ' 已连败 ' + coarseFail + ' 次，不要只微调坐标/参数继续试：换工具、换区域或先感知确认，做不到就汇报卡点。' : '') + (ppCycles === 2 ? '\n[系统] 你正在两个动作之间来回往返（A-B-A-B）且背包零收益，属于往返死循环：严禁继续这两个动作，立刻换全新方向/目标或完全不同的工具打破循环。' : '') + (stallCount >= 3 ? '\n[系统] 你已在世界状态不变的情况下重复同一动作 ' + stallCount + ' 次，属于原地打转：立刻换工具/换目标/先感知，做不到就汇报卡点，不要再重复。' : '') })
+      history.push({ role: 'user', content: '[工具结果] ' + result + (eventInterrupted ? '（被世界事件打断，不是工具本身失败，事件见下一条系统消息）' : '') + (errSigStreak === 2 ? '\n[系统] 同一工具已两次报同一个错误，换坐标/换参数没用：先补前置条件（缺工具就先合成、不可达就换区域）或换完全不同的工具，再失败一次我会停下汇报。' : '') + (failStreak >= 3 ? '\n[系统] 同一操作已连败 ' + failStreak + ' 次，禁止原样重试：换工具/换参数/先感知确认，做不到就汇报卡点。' : '') + (coarseFail >= 4 && failStreak < 3 ? '\n[系统] 同类动作 ' + out.tool + ' 已连败 ' + coarseFail + ' 次，不要只微调坐标/参数继续试：换工具、换区域或先感知确认，做不到就汇报卡点。' : '') + (ppCycles === 2 ? '\n[系统] 你正在两个动作之间来回往返（A-B-A-B）且背包零收益，属于往返死循环：严禁继续这两个动作，立刻换全新方向/目标或完全不同的工具打破循环。' : '') + (stallCount >= 3 ? '\n[系统] 你已在世界状态不变的情况下重复同一动作 ' + stallCount + ' 次，属于原地打转：立刻换工具/换目标/先感知，做不到就汇报卡点，不要再重复。' : '') })
       await compressIfNeeded()
     }
     log(C.blue + '[回复] 这事有点复杂，我先做到这，你看看还差啥' + C.reset)
@@ -1491,7 +1527,40 @@ function start() {
     if (cfg.owner && from === cfg.owner) aiCommand(bot, from, text)
     else { log(C.gray + '私聊 <' + from + '> ' + text + C.reset); aiReply(bot, from, text) }
   })
-  bot.on('death', () => { log('死亡，自动复活'); setTimeout(() => bot.respawn(), 2000) })
+  bot.on('move', () => { // 位置轨迹（节流250ms留2秒），供瞬移判定
+    const now = Date.now(), p = bot.entity && bot.entity.position
+    if (!p) return
+    bot._posTrail = bot._posTrail || []
+    if (!bot._posTrail.length || now - bot._posTrail[bot._posTrail.length - 1].at >= 250) {
+      bot._posTrail.push({ x: p.x, z: p.z, at: now })
+      while (bot._posTrail.length && now - bot._posTrail[0].at > 2000) bot._posTrail.shift()
+    }
+  })
+  bot.on('forcedMove', () => {
+    const p = bot.entity && bot.entity.position
+    if (p && teleportJump(bot._posTrail || [], p) > 8) {
+      bot._posTrail = []
+      interruptForWorldEvent(bot, 'teleport', '被传送/强制移动到约 ' + Math.round(p.x) + ',' + Math.round(p.y) + ',' + Math.round(p.z) + '，原目标位置已失效')
+    }
+  })
+  bot.on('health', () => {
+    const prev = bot._lastHealth, hp = bot.health
+    bot._lastHealth = hp
+    if (prev == null || hp <= 0) return // 死亡由 death 事件处理，不重复报
+    const drop = prev - hp, now = Date.now()
+    if ((drop >= 8 || (hp <= 6 && drop >= 4)) && now - lastHealthInterruptAt > 15000) {
+      lastHealthInterruptAt = now
+      interruptForWorldEvent(bot, 'damage', '刚受到重创，血量 ' + Math.round(prev) + '→' + Math.round(hp) + '，先吃/逃/确认攻击者再继续')
+    }
+  })
+  bot.on('death', () => {
+    const p = bot.entity && bot.entity.position
+    const where = p ? '约 ' + Math.round(p.x) + ',' + Math.round(p.y) + ',' + Math.round(p.z) : '未知位置'
+    log('死亡（' + where + '），自动复活')
+    interruptForWorldEvent(bot, 'death', '我死了，死亡地点' + where + '，掉落物可能在那里；复活后先确认位置和背包，决定回去捡还是继续原任务')
+    if (currentTask) saveCheckpoint('死亡于' + where + '，复活后继续')
+    setTimeout(() => bot.respawn(), 2000)
+  })
   bot.on('kicked', (r) => log('被踢:', r))
   bot.on('error', (e) => log('错误:', e.message))
   bot.on('end', (reason) => {
