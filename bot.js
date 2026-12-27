@@ -872,6 +872,32 @@ function pingPongCycles(recent) { // recent: [{sig, gained}]，返回往返周�
   return 0
 }
 
+// 过期计划守卫（吸收 VasilisDragon/cairn 的 plan_guard stale-plan activation）：
+// 感知喂给模型后，模型思考要几秒到几十秒，期间可能被击退/掉落/传送、
+// 掉血、怪贴脸。旧逻辑拿着过期感知照样执行工具（如回头挖空气、
+// 朝旧坐标走、残血还下矿）。现在思考前拍快照，执行前复验：
+// 状态漂移过大就作废这一步、回喂原因让模型看新感知重决策。
+// 生存类工具（吃/逃/打）与无害工具（说话/记忆/停）豁免，永远放行。
+const STALE_EXEMPT = new Set(['eat', 'flee', 'attack_nearest', 'say', 'remember', 'forget', 'stop_follow', 'read_book'])
+function snapshotState(bot) {
+  try {
+    const p = bot.entity.position
+    const h = nearestHostile(bot, 24)
+    return { x: p.x, y: p.y, z: p.z, health: bot.health, hostile: h ? { name: h.name, dist: h.position.distanceTo(p) } : null }
+  } catch { return null }
+}
+function staleReasons(before, now) { // 纯函数：两份快照对比，返回过期原因数组
+  if (!before || !now) return []
+  const reasons = []
+  const drift = Math.hypot(now.x - before.x, now.y - before.y, now.z - before.z)
+  if (drift > 4) reasons.push('位置已漂移 ' + drift.toFixed(1) + ' 格（被击退/掉落/传送）')
+  if (before.health - now.health >= 4) reasons.push('血量从 ' + Math.round(before.health) + ' 掉到 ' + Math.round(now.health))
+  else if (now.health <= 6 && before.health > 6) reasons.push('血量已降到危险值 ' + Math.round(now.health))
+  if (now.hostile && now.hostile.dist <= 8 && (!before.hostile || before.hostile.dist > 12))
+    reasons.push(now.hostile.name + ' 已贴近到 ' + now.hostile.dist.toFixed(1) + ' 格')
+  return reasons
+}
+
 async function agentLoop(bot, from, text) {
   if (!cfg.aiKey || !cfg.aiBase) { sayChat(bot, '没配 AI，只能用 !goto !come !follow !mine !stop !status'); return }
   const token = taskToken
@@ -883,7 +909,7 @@ async function agentLoop(bot, from, text) {
   try {
     await modelReady
     await compressIfNeeded()
-    let toolsUsed = 0, nudges = 0, formatRetries = 0, emptyRetries = 0, reportNudges = 0, postReplans = 0
+    let toolsUsed = 0, nudges = 0, formatRetries = 0, emptyRetries = 0, reportNudges = 0, postReplans = 0, staleRejects = 0
     // 验收目标：新任务现记背包基准；续跑从检查点恢复基准，避免把旧库存算成新进度
     if (taskLike) {
       if (!text.startsWith('[续跑]')) { taskGoal = parseGoal(text); if (taskGoal) taskGoal.baseline = countGoal(bot, taskGoal) }
@@ -909,6 +935,7 @@ async function agentLoop(bot, from, text) {
         { role: 'user', content: '[当前感知]\n' + perception(bot) + '\n继续完成主人的要求，或回复。' }
       ]
       setStatus('思考中（第' + (step + 1) + '步）')
+      const snapBefore = snapshotState(bot) // 过期计划守卫：思考前快照
       const raw = await aiChat(cfg.aiModel, messages, 400)
       if (token !== taskToken) { log('[AI] 任务已被中断/断线，旧循环退出'); return } // 防僵尸循环误清检查点或在死连接上发言
       const out = parseModelOutput(raw)
@@ -969,6 +996,17 @@ async function agentLoop(bot, from, text) {
         return
       }
       const tool = tools[out.tool]
+      // 过期计划守卫：思考期间世界已大变，这一步作废，看新感知重决策；
+      // 连续作废 3 次后放行，防被持续推搡时活锁（生存反射在循环顶先跑）
+      if (tool && !STALE_EXEMPT.has(out.tool) && staleRejects < 3) {
+        const stale = staleReasons(snapBefore, snapshotState(bot))
+        if (stale.length) {
+          staleRejects++
+          log('[系统] 计划已过期作废（' + staleRejects + '/3）：' + stale.join('；'))
+          history.push({ role: 'user', content: '[系统] 你思考期间世界变了：' + stale.join('；') + '。刚才的 ' + out.tool + ' 已作废没执行。看最新感知重新决策，危险先处理（吃/逃/打），别按旧坐标旧状态行动。' })
+          continue
+        }
+      }
       log(C.yellow + '[AI→工具] ' + out.tool + ' ' + JSON.stringify(out.args || {}) + C.reset)
       let result
       setStatus('调用工具 ' + out.tool)
@@ -980,7 +1018,7 @@ async function agentLoop(bot, from, text) {
       } catch (e) { result = '失败: ' + translateError(e) }
       lastToolFailed = result.startsWith('失败:')
       if (lastToolFailed) lastFailure = result.slice(3)
-      else aiResumeCount = 0 // 有一步真成功，说明接口恢复，后续故障重新计续跑额度
+      else { aiResumeCount = 0; staleRejects = 0 } // 有一步真成功：接口恢复、世界稳定，续跑/过期作废额度清零
       // 无进展守卫：同一工具同参数连败 3 次，禁止原样重试，逼模型换方法或汇报
       const sig = out.tool + JSON.stringify(out.args || {})
       failStreak = lastToolFailed && sig === lastToolSig ? failStreak + 1 : (lastToolFailed ? 1 : 0)
