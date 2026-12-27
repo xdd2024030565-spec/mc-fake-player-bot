@@ -473,6 +473,30 @@ function installEdgeGuard(bot) {
   bot._edgeGuardInstalled = true
   bot.on('physicsTick', () => { try { edgeGuardTick(bot) } catch {} })
 }
+// ---- 不可达地点记忆（吸收 TravnikovDev/Minecraft-GPT core/failures.ts +
+// managers/stuckWatch.ts：卡死放弃时把目标地点记为一段时间内不可达，之后
+// 再走同一地点立刻失败，不再重复走进同一条死路）----
+// 适配：按 4 格网格记（模型微调坐标也绕不过），10 分钟过期；若 bot 已离开
+// 失败时位置 16 格以上（换了个方向接近，路可能通）则解除；成功到达也清除。
+const unreachablePlaces = new Map() // key -> {until, reason, tx,ty,tz, fx, fy, fz}
+function placeKey(p) { return Math.floor(p.x / 4) + ',' + Math.floor(p.y / 4) + ',' + Math.floor(p.z / 4) }
+function rememberUnreachable(pos, fromPos, reason, now = Date.now()) {
+  for (const [k, v] of unreachablePlaces) if (now > v.until) unreachablePlaces.delete(k)
+  if (unreachablePlaces.size >= 50) unreachablePlaces.delete(unreachablePlaces.keys().next().value)
+  unreachablePlaces.set(placeKey(pos), { until: now + 10 * 60000, reason, tx: pos.x, ty: pos.y, tz: pos.z, fx: fromPos?.x ?? 0, fy: fromPos?.y ?? 0, fz: fromPos?.z ?? 0 })
+}
+function recentUnreachable(pos, botPos, now = Date.now()) {
+  for (const [k, e] of unreachablePlaces) {
+    if (now > e.until) { unreachablePlaces.delete(k); continue }
+    if (Math.hypot(pos.x - e.tx, pos.y - e.ty, pos.z - e.tz) >= 6) continue // 与失败目标6格内算同一地点，微调坐标/跨网格都绕不过
+    if (botPos && Math.hypot(botPos.x - e.fx, botPos.y - e.fy, botPos.z - e.fz) > 16) { unreachablePlaces.delete(k); return null }
+    return e
+  }
+  return null
+}
+function clearUnreachableNear(pos) {
+  for (const [k, e] of unreachablePlaces) if (Math.hypot(pos.x - e.tx, pos.y - e.ty, pos.z - e.tz) < 6) unreachablePlaces.delete(k)
+}
 async function gotoNear(bot, pos, range) {
   if (agentRunning) setStatus('寻路中')
   // 进展感知寻路（吸收 MC-CIV 的 thinkTimeout + 无进展放弃）：不可达/被堵目标
@@ -486,6 +510,8 @@ async function gotoNear(bot, pos, range) {
   const token = taskToken
   bot._edgeStop = null
   const dist = () => bot.entity ? bot.entity.position.distanceTo(pos) : Infinity
+  const remembered = dist() > r + 2 ? recentUnreachable(pos, bot.entity?.position) : null
+  if (remembered) throw new Error('这个地点约10分钟内刚寻路失败过（' + remembered.reason + '），已记住不再重复走同一条死路；换个目标，或先走到16格外的另一个方向再接近，或等几分钟再试')
   for (let attempt = 0; attempt < 2; attempt++) {
     let best = dist(), lastProgress = Date.now(), timer
     let lastPos = bot.entity ? bot.entity.position.clone() : null, lastMoved = Date.now()
@@ -511,16 +537,16 @@ async function gotoNear(bot, pos, range) {
     nav.catch(() => {}) // 无进展放弃后 goto 的迟到拒绝不算未处理异常
     try {
       await Promise.race([nav, stuck])
-      if (dist() <= r + 2.5) return // 到达复验通过
-      if (attempt || token !== taskToken) throw new Error('寻路结束但没真正到达（还差约 ' + Math.round(dist()) + ' 格），可能被堵或目标不可达；换个目标或先感知周围找路')
+      if (dist() <= r + 2.5) { clearUnreachableNear(pos); return } // 到达复验通过，清除不可达记忆
+      if (attempt || token !== taskToken) { if (token === taskToken) rememberUnreachable(pos, bot.entity?.position, '寻路结束但没真正到达'); throw new Error('寻路结束但没真正到达（还差约 ' + Math.round(dist()) + ' 格），可能被堵或目标不可达；换个目标或先感知周围找路') }
       log('[寻路] 返回但未到达，自动重新寻路一次')
     } catch (e) {
       if (token !== taskToken) throw e // 主人已喊停，不重试
       if (!/^(STUCK|EDGE):/.test(e.message || '')) throw e
       const edge = e.message.startsWith('EDGE:')
-      if (attempt) throw new Error(edge
+      if (attempt) { rememberUnreachable(pos, bot.entity?.position, edge ? '前方悬崖刹停' : '重规划后仍卡住'); throw new Error(edge
         ? '前方是悬崖（落差约 ' + e.message.slice(5) + ' 格）已刹停防摔，换条路线绕过去或换个目标，不要朝这个方向硬走'
-        : '寻路无进展已放弃：重规划后仍卡住（还差约 ' + e.message.slice(6) + ' 格），目标可能不可达或被堵；换个目标、走近一点再试，或先感知周围找路')
+        : '寻路无进展已放弃：重规划后仍卡住（还差约 ' + e.message.slice(6) + ' 格），目标可能不可达或被堵；换个目标、走近一点再试，或先感知周围找路') }
       bot._edgeStop = null
       log(edge ? '[寻路] 悬崖刹停，自动绕行重规划一次' : '[寻路] 卡住，自动重新寻路一次')
     } finally { clearInterval(timer) }
