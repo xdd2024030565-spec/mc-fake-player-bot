@@ -383,23 +383,44 @@ async function gotoNear(bot, pos, range) {
   // 进展感知寻路（吸收 MC-CIV 的 thinkTimeout + 无进展放弃）：不可达/被堵目标
   // 不再挂满工具 watchdog 的 180s，20s 没靠近就快速报错回喂模型换目标/换路线；
   // 只要在持续靠近，长途跋涉不受影响。
-  const goal = new goals.GoalNear(pos.x, pos.y, pos.z, range ?? 2)
+  // 卡住自动重规划（吸收 mineflayer-baritone executor 的 stuck→replan，挖方块时
+  // 豁免）：第一次卡住不直接放弃，先停下从当前位置重新寻路一次（门框/拐角卡住
+  // 多半换条路就通），第二次仍卡才报错；另加到达复验，goto 正常返回但实际没到
+  // 不许假报到达。主人喊停（taskToken 变）绝不重试。
+  const r = range ?? 2
+  const token = taskToken
   const dist = () => bot.entity ? bot.entity.position.distanceTo(pos) : Infinity
-  let best = dist(), lastProgress = Date.now(), timer
-  const stuck = new Promise((_, reject) => {
-    timer = setInterval(() => {
-      const d = dist()
-      if (d < best - 1) { best = d; lastProgress = Date.now() }
-      else if (Date.now() - lastProgress > 20000 && d > (range ?? 2) + 1) {
-        clearInterval(timer)
-        try { bot.pathfinder.setGoal(null); bot.clearControlStates() } catch {}
-        reject(new Error('寻路无进展已放弃：20s 没靠近目标（还差约 ' + Math.round(d) + ' 格），目标可能不可达或被堵；换个目标、走近一点再试，或先感知周围找路'))
-      }
-    }, 2000)
-  })
-  const nav = bot.pathfinder.goto(goal)
-  nav.catch(() => {}) // 无进展放弃后 goto 的迟到拒绝不算未处理异常
-  try { await Promise.race([nav, stuck]) } finally { clearInterval(timer) }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let best = dist(), lastProgress = Date.now(), timer
+    let lastPos = bot.entity ? bot.entity.position.clone() : null, lastMoved = Date.now()
+    const stuck = new Promise((_, reject) => {
+      timer = setInterval(() => {
+        const d = dist(), now = Date.now()
+        if (d < best - 1) { best = d; lastProgress = now }
+        if (bot.entity && lastPos && bot.entity.position.distanceTo(lastPos) > 0.3) { lastPos = bot.entity.position.clone(); lastMoved = now }
+        const immobile = now - lastMoved > 8000 && !bot.targetDigBlock // 原地不动8s（挖路豁免）
+        if ((now - lastProgress > 20000 || immobile) && d > r + 1) {
+          clearInterval(timer)
+          try { bot.pathfinder.setGoal(null); bot.clearControlStates() } catch {}
+          reject(new Error('STUCK:' + Math.round(d)))
+        }
+      }, 1000)
+    })
+    const nav = bot.pathfinder.goto(new goals.GoalNear(pos.x, pos.y, pos.z, r))
+    nav.catch(() => {}) // 无进展放弃后 goto 的迟到拒绝不算未处理异常
+    try {
+      await Promise.race([nav, stuck])
+      if (dist() <= r + 2.5) return // 到达复验通过
+      if (attempt || token !== taskToken) throw new Error('寻路结束但没真正到达（还差约 ' + Math.round(dist()) + ' 格），可能被堵或目标不可达；换个目标或先感知周围找路')
+      log('[寻路] 返回但未到达，自动重新寻路一次')
+    } catch (e) {
+      if (token !== taskToken) throw e // 主人已喊停，不重试
+      if (!/^STUCK:/.test(e.message || '')) throw e
+      if (attempt) throw new Error('寻路无进展已放弃：重规划后仍卡住（还差约 ' + e.message.slice(6) + ' 格），目标可能不可达或被堵；换个目标、走近一点再试，或先感知周围找路')
+      log('[寻路] 卡住，自动重新寻路一次')
+    } finally { clearInterval(timer) }
+    await new Promise(res => setTimeout(res, 300))
+  }
 }
 async function equipBestTool(bot, block) {
   let best = null, bestTime = Infinity
