@@ -1324,6 +1324,7 @@ function stopAll(bot) {
   msgQueue.length = 0
   currentTask = ''; selfResumeCount = 99; clearCheckpoint() // 动作管理器：主人喊停，取消续跑并清检查点
   agentRunning = false
+  queueGen++ // 作废旧队列世代（吸收 moss-live startTask 的 ctl 身份守卫：旧任务 finally 只清自己）
   queueRunning = false // 停止后队列解锁，新消息不再误判排队
   toolStartedAt = 0
   setStatus('')
@@ -1351,6 +1352,7 @@ async function aiReply(bot, from, text) {
 // 主人入口：stop 立即中断，其余排队依次处理（连发合并），不打断当前任务
 let msgQueue = []
 let queueRunning = false
+let queueGen = 0 // 队列世代：stop/断线后旧 processQueue 不许清新队列的锁、不许抢新消息，防两个 agentLoop 并行抢工具
 async function runDirect(bot, from, text) { // !指令走工具，返回是否已处理
   const m = text.match(/^!(\w+)\s*(.*)$/)
   if (!m) return false
@@ -1373,10 +1375,12 @@ async function runDirect(bot, from, text) { // !指令走工具，返回是否�
 async function processQueue() {
   if (queueRunning) return
   queueRunning = true
+  const gen = ++queueGen
   try {
-    while (msgQueue.length) {
+    while (msgQueue.length && gen === queueGen) {
       // 短暂等一下，把连发的几条合并成一条再处理
       if (!msgQueue[0].text.startsWith('!')) await new Promise(r => setTimeout(r, 700))
+      if (gen !== queueGen || !msgQueue.length) break // 等合并期间被 stop/断线：旧世代不抢新消息、空队列不取 undefined
       const first = msgQueue.shift()
       let text = first.text
       if (!text.startsWith('!')) {
@@ -1388,7 +1392,7 @@ async function processQueue() {
       if (text.startsWith('!') && await runDirect(liveBot, first.from, text)) continue
       await agentLoop(liveBot, first.from, text)
     }
-  } finally { queueRunning = false; if (!agentRunning) setStatus('') }
+  } finally { if (gen === queueGen) { queueRunning = false; if (!agentRunning) setStatus('') } } // 旧世代 finally 不清新队列锁
 }
 async function sideChat(bot, from, text) { // 任务执行中并行闲聊/问进度，不打断任务
   try {
@@ -1567,7 +1571,7 @@ function start() {
     clearInterval(bot._afk); clearInterval(bot._auto)
     if (agentRunning && currentTask) { // 长任务被断线打断：检查点已落盘，作废旧循环，重连后自动续跑
       saveCheckpoint('断线中断，等待重连后继续')
-      taskToken++; bot._toolGen = ++toolGen; agentRunning = false; queueRunning = false; toolStartedAt = 0; setStatus('')
+      taskToken++; bot._toolGen = ++toolGen; agentRunning = false; queueGen++; queueRunning = false; toolStartedAt = 0; setStatus('')
       try { bot.pathfinder.setGoal(null); bot.clearControlStates() } catch {}
       log('[自主] 断线打断任务，已存检查点，重连后自动继续：' + currentTask)
     }
