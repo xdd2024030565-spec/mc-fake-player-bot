@@ -1006,6 +1006,34 @@ async function survivalReflex(bot) {
   return ''
 }
 
+// 补给告警（吸收 Tomorins/MinecraftBot src/safety/supervisor.ts 的边沿触发监督）：
+// 长收集任务背包满了掉落捡不起来、验收增量永远不涨，模型却只会继续挖；
+// 最后一把镐耐久见底突然碎掉也会让任务无声卡死。确定性检查每步跑：
+// 背包占用 >=35/36 格、工具/盔甲耐久剩余 <10% 时告警一次（边沿触发，
+// 状态解除后重置、再犯再报），喂回历史让模型先存箱/丢弃/合成备用再继续。
+function supplyWarnings(items) { // 纯函数：返回当前告警 [{key, text}]
+  const warns = []
+  if (items.length >= 35) warns.push({ key: 'full', text: '背包已占用 ' + items.length + '/36 格接近满，继续收集掉落物将捡不起来、进度不会涨；先把东西存进箱子或丢掉无用物品再继续' })
+  for (const it of items) {
+    if (!/pickaxe|_axe|shovel|sword|_hoe|shears|fishing_rod|bow|crossbow|trident|shield|helmet|chestplate|leggings|boots/.test(it.name || '')) continue
+    if (typeof it.maxDurability === 'number' && it.maxDurability > 0 && typeof it.durabilityUsed === 'number') {
+      const left = it.maxDurability - it.durabilityUsed
+      if (left / it.maxDurability < 0.1) warns.push({ key: 'dura:' + it.slot + ':' + it.name, text: it.name + ' 耐久只剩约 ' + Math.max(0, left) + ' 点快碎了；先合成/换一把备用工具再继续，别等它碎了任务卡死' })
+    }
+  }
+  return warns
+}
+function supplyWatch(bot) { // 边沿触发：只报新出现的告警，解除的从已报集合移除
+  try {
+    const warns = supplyWarnings(bot.inventory.items())
+    const seen = bot._supplyWarned || (bot._supplyWarned = new Set())
+    const fresh = warns.filter(w => !seen.has(w.key))
+    for (const k of [...seen]) if (!warns.some(w => w.key === k)) seen.delete(k)
+    for (const w of fresh) seen.add(w.key)
+    return fresh.map(w => w.text).join('；')
+  } catch { return '' }
+}
+
 // 往返循环检测（吸收 Block-of-Thought policy_v5 的 _ping_pong_pair）：
 // 最近 4/6 步是 A-B-A-B(/A-B) 且背包零收益 = 两个动作来回打转，
 // 同动作连败/停滞指纹都查不到这种（每步都"成功"、状态还在变）。
@@ -1084,6 +1112,8 @@ async function agentLoop(bot, from, text) {
       if (token !== taskToken) { log('[AI] 任务被中断'); setStatus(''); return }
       const reflex = await survivalReflex(bot)
       if (reflex) history.push({ role: 'user', content: '[系统] 生存反射：' + reflex + '继续原任务。' })
+      const supply = supplyWatch(bot)
+      if (supply) { log('[自主] 补给告警：' + supply); history.push({ role: 'user', content: '[系统] 补给告警：' + supply + '。处理完再继续原任务，不要无视。' }) }
       if (token !== taskToken) { log('[AI] 任务被中断'); setStatus(''); return }
       const messages = [
         { role: 'system', content: systemPrompt() },
