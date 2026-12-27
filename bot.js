@@ -175,10 +175,35 @@ function sayChat(bot, text) {
 }
 
 // ---- 长期记忆 memory.json ----
+// 原子落盘（吸收 rugbedbugg/Person person_persistence/snapshot.py 的
+// 临时文件+fsync+os.replace）：旧逻辑直接 writeFileSync 覆盖 memory.json，
+// 手机杀 Termux/断电正好写到一半，文件就损坏，启动时 JSON.parse 失败被
+// catch 吞掉，长期记忆+长任务检查点全丢、任务无声消失。现在先写同目录
+// 临时文件并 fsync，再 rename 原子替换，旧文件另存 .bak；启动时主文件
+// 损坏自动回退 .bak 恢复，不再整份记忆陪葬。
 const memPath = path.join(__dirname, 'memory.json')
+function atomicWriteJson(p, obj) {
+  const tmp = p + '.tmp-' + process.pid
+  const fd = fs.openSync(tmp, 'w')
+  try { fs.writeSync(fd, JSON.stringify(obj, null, 2)); fs.fsyncSync(fd) } finally { fs.closeSync(fd) }
+  try { if (fs.existsSync(p)) fs.copyFileSync(p, p + '.bak') } catch {}
+  fs.renameSync(tmp, p)
+}
+function loadMemoryFile(p) { // 主文件坏了回退 .bak；都坏返回 null
+  for (const f of [p, p + '.bak']) {
+    try { const m = JSON.parse(fs.readFileSync(f, 'utf8')); if (m && typeof m === 'object') return { m, fromBak: f !== p } } catch {}
+  }
+  return null
+}
 let longFacts = [], savedSummary = '', savedHistory = [], taskCheckpoint = null
-try { const m = JSON.parse(fs.readFileSync(memPath, 'utf8')); longFacts = m.facts || []; savedSummary = m.summary || ''; savedHistory = m.history || []; taskCheckpoint = m.checkpoint || null } catch {}
-function saveFacts() { try { fs.writeFileSync(memPath, JSON.stringify({ facts: longFacts, summary: typeof summary !== 'undefined' ? summary : savedSummary, history: (typeof history !== 'undefined' ? history : savedHistory).slice(-30), checkpoint: taskCheckpoint }, null, 2)) } catch (e) { log('记忆保存失败:', e.message) } }
+{
+  const loaded = loadMemoryFile(memPath)
+  if (loaded) {
+    if (loaded.fromBak) log('[记忆] memory.json 已损坏，已从 memory.json.bak 恢复记忆与任务检查点')
+    longFacts = loaded.m.facts || []; savedSummary = loaded.m.summary || ''; savedHistory = loaded.m.history || []; taskCheckpoint = loaded.m.checkpoint || null
+  }
+}
+function saveFacts() { try { atomicWriteJson(memPath, { facts: longFacts, summary: typeof summary !== 'undefined' ? summary : savedSummary, history: (typeof history !== 'undefined' ? history : savedHistory).slice(-30), checkpoint: taskCheckpoint }) } catch (e) { log('记忆保存失败:', e.message) } }
 // 任务检查点（吸收 CaYa TaskQueue 被打断后重新入队 + ADAM checkpoint）：长任务每步落盘，
 // 断线/重启后凭检查点自动续跑，不再一断线就把任务丢了。完成/喊停/卡死停下时清除。
 let taskGoal = null // 当前任务的可验收目标（见 parseGoal），随检查点落盘，续跑不丢基准
