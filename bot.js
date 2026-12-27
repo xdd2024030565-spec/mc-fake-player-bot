@@ -114,6 +114,7 @@ let firstTry = true
 let agentRunning = false
 let currentTask = '' // self-prompter: 当前长任务，意外结束时自动续跑
 let selfResumeCount = 0
+let aiResumeCount = 0 // AI 接口可重试故障（断网/超时/429/5xx）后自动续跑次数，工具成功即清零
 let taskToken = 0 // stop 时递增，中断当前任务循环
 
 // ---- 聊天队列：长消息按90字分段，每条间隔2.5秒，防服务器发言限速 ----
@@ -201,11 +202,16 @@ async function aiChat(model, messages, maxTokens) {
       if (res.ok && !data?.error) return data?.choices?.[0]?.message?.content || ''
       const msg = data?.error?.message || ('HTTP ' + res.status)
       lastErr = new Error(msg)
-      if (res.status !== 429 && res.status < 500) throw lastErr // 4xx 不重试
+      // 错误分类（吸收 aiplayer-mc-bot 的 retryable 标记）：429/5xx 可重试，
+      // 401/403/400 等 4xx 是配置问题，重试无用，标记后上层直接停不空转
+      lastErr.status = res.status
+      lastErr.retryable = res.status === 429 || res.status >= 500
+      if (!lastErr.retryable) throw lastErr
       log('[AI] 请求失败(' + msg + ')，重试中 ' + (attempt + 1) + '/3')
     } catch (e) {
       if (e === lastErr) throw e
       lastErr = e.name === 'AbortError' ? new Error('AI 请求超时(45s)') : e
+      lastErr.retryable = true // 断网/DNS/超时都是暂时故障，值得稍后自动续跑
       log('[AI] 请求异常(' + lastErr.message + ')，重试中 ' + (attempt + 1) + '/3')
     } finally { clearTimeout(timer) }
   }
@@ -857,7 +863,7 @@ async function agentLoop(bot, from, text) {
   const token = taskToken
   agentRunning = true
   const taskLike = /续跑|去|来|挖|砍|做|点|开|关|发|送|给|找|打|吃|睡|放|建|合成|收集|杀|tp|传送|跟|停|查|报告|设置|使用|记住|忘掉/.test(text)
-  if (!text.startsWith('[续跑]')) { if (taskLike) { currentTask = text; selfResumeCount = 0; taskCheckpoint = null } }
+  if (!text.startsWith('[续跑]')) { if (taskLike) { currentTask = text; selfResumeCount = 0; aiResumeCount = 0; taskCheckpoint = null } }
   else if (!currentTask && taskCheckpoint) currentTask = taskCheckpoint.task
   history.push({ role: 'user', content: from + ' 说：' + text })
   try {
@@ -956,6 +962,7 @@ async function agentLoop(bot, from, text) {
       } catch (e) { result = '失败: ' + translateError(e) }
       lastToolFailed = result.startsWith('失败:')
       if (lastToolFailed) lastFailure = result.slice(3)
+      else aiResumeCount = 0 // 有一步真成功，说明接口恢复，后续故障重新计续跑额度
       // 无进展守卫：同一工具同参数连败 3 次，禁止原样重试，逼模型换方法或汇报
       const sig = out.tool + JSON.stringify(out.args || {})
       failStreak = lastToolFailed && sig === lastToolSig ? failStreak + 1 : (lastToolFailed ? 1 : 0)
@@ -985,8 +992,24 @@ async function agentLoop(bot, from, text) {
     sayChat(bot, '这事有点复杂，我先做到这，你看看还差啥')
   } catch (e) {
     log('AI 指挥失败:', translateError(e))
-    log(C.blue + '[回复] 我这边出了点问题：' + translateError(e) + C.reset)
-    sayChat(bot, '我这边出了点问题：' + translateError(e))
+    // AI 接口暂时故障不丢长任务（吸收 aiplayer-mc-bot 的 retryable 分类）：
+    // aiChat 内已重试 3 次仍失败，多半是断网/限流/服务端抖动。旧逻辑直接
+    // 报错结束、任务死在原地等主人重发；现在凭检查点退避自动续跑（20/40/80s，
+    // 最多 3 次），主人喊停（token 变）或 4xx 配置错误绝不续跑。
+    if (taskLike && currentTask && token === taskToken && e.retryable && aiResumeCount < 3) {
+      aiResumeCount++
+      const delay = 20000 * 2 ** (aiResumeCount - 1)
+      log('[自主] AI 接口故障，' + delay / 1000 + 's 后自动续跑任务（第' + aiResumeCount + '/3 次）')
+      if (aiResumeCount === 1) sayChat(bot, '我这边连接抖了一下，任务没丢，稍后自动继续。')
+      const resumeTask = currentTask
+      setTimeout(() => {
+        if (!agentRunning && token === taskToken && currentTask === resumeTask)
+          agentLoop(bot, from, '[续跑] AI 接口恢复后继续未完成任务：' + resumeTask + '。先感知确认现状，已完成的部分不要重复。')
+      }, delay)
+    } else {
+      log(C.blue + '[回复] 我这边出了点问题：' + translateError(e) + C.reset)
+      sayChat(bot, '我这边出了点问题：' + translateError(e))
+    }
   } finally {
     saveFacts()
     toolStartedAt = 0
