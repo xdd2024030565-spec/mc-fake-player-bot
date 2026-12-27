@@ -4,11 +4,39 @@ const fs = require('fs')
 const path = require('path')
 
 // 极简 .env 读取，避免多装依赖
+// 配置自愈：更新只覆盖 bot.js，但 .env 曾被覆盖/丢失过——
+// 每次启动若 .env 完整就自动备份到 .env.bak；若 .env 缺项或是示例占位值，
+// 自动用 .env.bak 补齐缺项（已有真实值优先），不用再手动恢复密码/API。
 const envPath = path.join(__dirname, '.env')
-if (fs.existsSync(envPath)) {
-  for (const line of fs.readFileSync(envPath, 'utf8').split('\n')) {
-    const m = line.match(/^\s*([A-Z_]+)\s*=\s*(.*)\s*$/)
-    if (m && !(m[1] in process.env)) process.env[m[1]] = m[2]
+const envBakPath = path.join(__dirname, '.env.bak')
+function parseEnvFile(p) {
+  const out = {}
+  if (!fs.existsSync(p)) return out
+  for (const line of fs.readFileSync(p, 'utf8').split('\n')) {
+    const m = line.match(/^\s*([A-Z_][A-Z0-9_]*)\s*=\s*(.*?)\s*$/)
+    if (m) out[m[1]] = m[2].replace(/^["']|["']$/g, '')
+  }
+  return out
+}
+const isPlaceholder = v => !v || /你的|xxx|^<.*>$|^your[_-]/i.test(v)
+const REQUIRED_ENV = ['MC_HOST', 'MC_LOGIN_PASSWORD', 'AI_API_KEY']
+{
+  const cur = parseEnvFile(envPath)
+  const bak = parseEnvFile(envBakPath)
+  const missing = REQUIRED_ENV.filter(k => isPlaceholder(cur[k]) && !isPlaceholder(bak[k]))
+  if (missing.length) {
+    const merged = { ...bak }
+    for (const [k, v] of Object.entries(cur)) if (!isPlaceholder(v)) merged[k] = v
+    fs.writeFileSync(envPath, Object.entries(merged).map(([k, v]) => k + '=' + v).join('\n') + '\n')
+    console.log('[配置] .env 缺项已从 .env.bak 自动恢复：' + missing.join(', '))
+  } else if (REQUIRED_ENV.every(k => !isPlaceholder(cur[k]))) {
+    try {
+      const now = fs.readFileSync(envPath, 'utf8')
+      if (!fs.existsSync(envBakPath) || fs.readFileSync(envBakPath, 'utf8') !== now) fs.writeFileSync(envBakPath, now)
+    } catch {}
+  }
+  for (const [k, v] of Object.entries(parseEnvFile(envPath))) {
+    if (!(k in process.env)) process.env[k] = v
   }
 }
 
@@ -81,6 +109,17 @@ const cfg = {
   aiKey: process.env.AI_API_KEY || '',
   aiModel: process.env.AI_MODEL || 'auto', // auto/留空 = 启动时从接口 /models 自动拉取
   flashModel: '' // 压缩摘要用，优先 deepseek-flash
+}
+// 启动配置自检（只报有无，不打印密码/key 本身）
+{
+  const lack = []
+  if (!cfg.host) lack.push('MC_HOST')
+  if (!cfg.loginPassword) lack.push('MC_LOGIN_PASSWORD')
+  if (!cfg.aiKey) lack.push('AI_API_KEY')
+  if (!cfg.owner || isPlaceholder(cfg.owner)) lack.push('MC_OWNER')
+  log('[配置] 服务器=' + (cfg.host || '未设置') + ' 假人=' + cfg.username + ' 主人=' + (cfg.owner || '未设置') +
+    ' 登录密码=' + (cfg.loginPassword ? '已设置' : '未设置') + ' AI key=' + (cfg.aiKey ? '已设置' : '未设置'))
+  if (lack.length) log('[配置] ⚠️ 缺少 ' + lack.join(', ') + '，请检查同目录 .env（.env.bak 有备份时会自动恢复）')
 }
 // 自动拉取模型列表：任务优先 deepseek-chat，压缩优先 deepseek-flash
 const modelReady = (async () => {
@@ -384,6 +423,56 @@ function perception(bot) {
 function findItem(bot, name) {
   return bot.inventory.items().find(i => i.name === name) || bot.inventory.items().find(i => i.name.includes(name))
 }
+// ---- 悬崖边缘守卫（吸收 yc-software/minecraft-agent-harness guards.js edgeGuardTick）----
+// pathfinder 默认 maxDropDown=4 + allowParkour，手机延迟下跟随/寻路常冲下悬崖摔死、
+// 长任务直接断。确定性物理 tick 守卫：地面移动前方 0.7 格四角全是 >3 格落差
+// （熔岩=无限深、水面按落差算）就立刻停寻路+清按键+刹车，不等 LLM 反应。
+// gotoNear 读 bot._edgeStop 快速报错回喂模型换路线，不再挂 8s 卡住计时。
+const SAFE_DROP = 3
+function openDropBelow(bot, x, feetY, z, limit = 8) {
+  for (let d = 1; d <= limit; d++) {
+    const b = bot.blockAt(new Vec3(x, feetY - d, z))
+    if (!b) return 0 // 区块未加载不误判
+    if (b.name === 'water') return d - 1
+    if (b.name === 'lava') return Infinity
+    if (b.boundingBox === 'block') return d - 1
+  }
+  return Infinity
+}
+function edgeGuardTick(bot) {
+  const e = bot.entity
+  if (!e?.onGround || !e.velocity || bot.game?.gameMode === 'creative') return false
+  const v = e.velocity, sp = Math.hypot(v.x, v.z)
+  if (!(sp > 0.03)) return false
+  const pos = e.position
+  if (bot.blockAt(pos)?.name === 'water') return false // 游泳不拦
+  const qx = pos.x + (v.x / sp) * 0.7, qz = pos.z + (v.z / sp) * 0.7
+  const fy = Math.floor(pos.y + 0.01)
+  let worst = null
+  for (const cx of new Set([Math.floor(qx - 0.3), Math.floor(qx + 0.3)]))
+    for (const cz of new Set([Math.floor(qz - 0.3), Math.floor(qz + 0.3)])) {
+      const feet = bot.blockAt(new Vec3(cx, fy, cz))
+      if (!feet || feet.boundingBox === 'block') return false
+      const drop = openDropBelow(bot, cx, fy, cz)
+      if (drop <= SAFE_DROP) return false
+      if (!worst || drop < worst) worst = drop
+    }
+  bot._edgeStop = { at: Date.now(), drop: worst }
+  try { bot.pathfinder?.setGoal(null) } catch {}
+  try { bot.clearControlStates() } catch {}
+  v.x = 0; v.z = 0
+  if (Date.now() - (bot._edgeLogAt || 0) > 30000) {
+    bot._edgeLogAt = Date.now()
+    log('[自主] 前方悬崖（落差' + (Number.isFinite(worst) ? worst : '8+') + '格），已刹停防摔')
+    if (!agentRunning) sayChat(bot, '前面是悬崖，我先停下了，你换个方向带我。')
+  }
+  return true
+}
+function installEdgeGuard(bot) {
+  if (bot._edgeGuardInstalled) return
+  bot._edgeGuardInstalled = true
+  bot.on('physicsTick', () => { try { edgeGuardTick(bot) } catch {} })
+}
 async function gotoNear(bot, pos, range) {
   if (agentRunning) setStatus('寻路中')
   // 进展感知寻路（吸收 MC-CIV 的 thinkTimeout + 无进展放弃）：不可达/被堵目标
@@ -395,6 +484,7 @@ async function gotoNear(bot, pos, range) {
   // 不许假报到达。主人喊停（taskToken 变）绝不重试。
   const r = range ?? 2
   const token = taskToken
+  bot._edgeStop = null
   const dist = () => bot.entity ? bot.entity.position.distanceTo(pos) : Infinity
   for (let attempt = 0; attempt < 2; attempt++) {
     let best = dist(), lastProgress = Date.now(), timer
@@ -404,6 +494,11 @@ async function gotoNear(bot, pos, range) {
         const d = dist(), now = Date.now()
         if (d < best - 1) { best = d; lastProgress = now }
         if (bot.entity && lastPos && bot.entity.position.distanceTo(lastPos) > 0.3) { lastPos = bot.entity.position.clone(); lastMoved = now }
+        if (bot._edgeStop && now - bot._edgeStop.at < 2000 && d > r + 1) { // 悬崖刹停：不等卡住计时，立刻回喂换路线
+          clearInterval(timer)
+          reject(new Error('EDGE:' + (Number.isFinite(bot._edgeStop.drop) ? bot._edgeStop.drop : '8+')))
+          return
+        }
         const immobile = now - lastMoved > 8000 && !bot.targetDigBlock // 原地不动8s（挖路豁免）
         if ((now - lastProgress > 20000 || immobile) && d > r + 1) {
           clearInterval(timer)
@@ -421,9 +516,13 @@ async function gotoNear(bot, pos, range) {
       log('[寻路] 返回但未到达，自动重新寻路一次')
     } catch (e) {
       if (token !== taskToken) throw e // 主人已喊停，不重试
-      if (!/^STUCK:/.test(e.message || '')) throw e
-      if (attempt) throw new Error('寻路无进展已放弃：重规划后仍卡住（还差约 ' + e.message.slice(6) + ' 格），目标可能不可达或被堵；换个目标、走近一点再试，或先感知周围找路')
-      log('[寻路] 卡住，自动重新寻路一次')
+      if (!/^(STUCK|EDGE):/.test(e.message || '')) throw e
+      const edge = e.message.startsWith('EDGE:')
+      if (attempt) throw new Error(edge
+        ? '前方是悬崖（落差约 ' + e.message.slice(5) + ' 格）已刹停防摔，换条路线绕过去或换个目标，不要朝这个方向硬走'
+        : '寻路无进展已放弃：重规划后仍卡住（还差约 ' + e.message.slice(6) + ' 格），目标可能不可达或被堵；换个目标、走近一点再试，或先感知周围找路')
+      bot._edgeStop = null
+      log(edge ? '[寻路] 悬崖刹停，自动绕行重规划一次' : '[寻路] 卡住，自动重新寻路一次')
     } finally { clearInterval(timer) }
     await new Promise(res => setTimeout(res, 300))
   }
@@ -1228,6 +1327,8 @@ function start() {
   bot.once('spawn', () => {
     reconnectDelay = 5000
     const mv = new Movements(bot); mv.canDig = false // 防传送后区块未加载时 pathfinder digTime 空指针崩溃
+    mv.maxDropDown = SAFE_DROP; mv.allowParkour = false // harness guards：不规划跳崖/跑酷路线，手机延迟下必摔
+    installEdgeGuard(bot)
     bot.pathfinder.setMovements(mv)
     bot.pathfinder.thinkTimeout = 15000 // 吸收 MC-CIV：单次算路最多想 15s，防复杂地形算路卡死长任务
     { const p = bot.entity.position; log(C.blue + '进入世界成功，坐标 (' + Math.floor(p.x) + ', ' + Math.floor(p.y) + ', ' + Math.floor(p.z) + ')' + C.reset) }
