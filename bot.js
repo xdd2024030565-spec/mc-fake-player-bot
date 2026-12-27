@@ -878,6 +878,13 @@ function pingPongCycles(recent) { // recent: [{sig, gained}]，返回往返周�
 // 朝旧坐标走、残血还下矿）。现在思考前拍快照，执行前复验：
 // 状态漂移过大就作废这一步、回喂原因让模型看新感知重决策。
 // 生存类工具（吃/逃/打）与无害工具（说话/记忆/停）豁免，永远放行。
+// 错误签名守卫（吸收 ViniciuscLemos/minecraft-ai-agent planner 的 carryOut：
+// 同技能同错误再失败一次就停重规划，因为那是技能/前置条件的问题不是计划问题）。
+// 旧守卫只认同参数连败/同类连败，模型换个坐标重试同一错误（如没镐挖石、
+// 目标不可达换个点）能无限烧 API。签名把数字抹成 #，坐标/距离变化不算新错误。
+function errorSignature(tool, result) {
+  return tool + ':' + String(result).replace(/^失败:\s*/, '').replace(/-?\d+(\.\d+)?/g, '#').replace(/\s+/g, ' ').trim().slice(0, 120)
+}
 const STALE_EXEMPT = new Set(['eat', 'flee', 'attack_nearest', 'say', 'remember', 'forget', 'stop_follow', 'read_book'])
 function snapshotState(bot) {
   try {
@@ -919,6 +926,7 @@ async function agentLoop(bot, from, text) {
     }
     let lastToolFailed = false, lastFailure = '', lastToolSig = '', failStreak = 0
     let coarseTool = '', coarseFail = 0 // 同类动作连败（只微调坐标也算，吸收 Block-of-Thought coarse_sig）
+    let errSig = '', errSigStreak = 0 // 同工具同错误签名连败（换参数也算，见 errorSignature）
     const recentExec = [] // 最近执行签名+是否有物品收益，供往返循环检测
     const invTotal = () => { try { return bot.inventory.items().reduce((s, i) => s + i.count, 0) } catch { return 0 } }
     const stallSeen = new Map() // 停滞指纹计数（吸收 MemorySmith Replan Governor）：动作+世界状态都没变=原地打转
@@ -1025,6 +1033,9 @@ async function agentLoop(bot, from, text) {
       lastToolSig = sig
       coarseFail = lastToolFailed && out.tool === coarseTool ? coarseFail + 1 : (lastToolFailed ? 1 : 0)
       coarseTool = out.tool
+      const curErrSig = lastToolFailed ? errorSignature(out.tool, result) : ''
+      errSigStreak = curErrSig && curErrSig === errSig ? errSigStreak + 1 : (curErrSig ? 1 : 0)
+      errSig = curErrSig
       recentExec.push({ sig, gained: invTotal() > invBefore })
       if (recentExec.length > 8) recentExec.splice(0, recentExec.length - 8)
       const ppCycles = pingPongCycles(recentExec)
@@ -1054,7 +1065,15 @@ async function agentLoop(bot, from, text) {
         currentTask = ''; clearCheckpoint()
         return
       }
-      history.push({ role: 'user', content: '[工具结果] ' + result + (failStreak >= 3 ? '\n[系统] 同一操作已连败 ' + failStreak + ' 次，禁止原样重试：换工具/换参数/先感知确认，做不到就汇报卡点。' : '') + (coarseFail >= 4 && failStreak < 3 ? '\n[系统] 同类动作 ' + out.tool + ' 已连败 ' + coarseFail + ' 次，不要只微调坐标/参数继续试：换工具、换区域或先感知确认，做不到就汇报卡点。' : '') + (ppCycles === 2 ? '\n[系统] 你正在两个动作之间来回往返（A-B-A-B）且背包零收益，属于往返死循环：严禁继续这两个动作，立刻换全新方向/目标或完全不同的工具打破循环。' : '') + (stallCount >= 3 ? '\n[系统] 你已在世界状态不变的情况下重复同一动作 ' + stallCount + ' 次，属于原地打转：立刻换工具/换目标/先感知，做不到就汇报卡点，不要再重复。' : '') })
+      if (errSigStreak >= 3) { // 同工具同错误连败 3 次（换参数也没用）：停下汇报，不无限重规划烧 API
+        const reply = '我卡住了：' + out.tool + ' 换着参数试了 ' + errSigStreak + ' 次都是同一个错误（' + lastFailure + '），先停下，你看看是不是缺工具/前置条件没满足。'
+        history.push({ role: 'assistant', content: reply })
+        log(C.blue + '[回复] ' + reply + C.reset)
+        sayChat(bot, reply)
+        currentTask = ''; clearCheckpoint()
+        return
+      }
+      history.push({ role: 'user', content: '[工具结果] ' + result + (errSigStreak === 2 ? '\n[系统] 同一工具已两次报同一个错误，换坐标/换参数没用：先补前置条件（缺工具就先合成、不可达就换区域）或换完全不同的工具，再失败一次我会停下汇报。' : '') + (failStreak >= 3 ? '\n[系统] 同一操作已连败 ' + failStreak + ' 次，禁止原样重试：换工具/换参数/先感知确认，做不到就汇报卡点。' : '') + (coarseFail >= 4 && failStreak < 3 ? '\n[系统] 同类动作 ' + out.tool + ' 已连败 ' + coarseFail + ' 次，不要只微调坐标/参数继续试：换工具、换区域或先感知确认，做不到就汇报卡点。' : '') + (ppCycles === 2 ? '\n[系统] 你正在两个动作之间来回往返（A-B-A-B）且背包零收益，属于往返死循环：严禁继续这两个动作，立刻换全新方向/目标或完全不同的工具打破循环。' : '') + (stallCount >= 3 ? '\n[系统] 你已在世界状态不变的情况下重复同一动作 ' + stallCount + ' 次，属于原地打转：立刻换工具/换目标/先感知，做不到就汇报卡点，不要再重复。' : '') })
       await compressIfNeeded()
     }
     log(C.blue + '[回复] 这事有点复杂，我先做到这，你看看还差啥' + C.reset)
