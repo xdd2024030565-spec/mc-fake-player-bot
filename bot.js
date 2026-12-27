@@ -858,6 +858,20 @@ async function survivalReflex(bot) {
   return ''
 }
 
+// 往返循环检测（吸收 Block-of-Thought policy_v5 的 _ping_pong_pair）：
+// 最近 4/6 步是 A-B-A-B(/A-B) 且背包零收益 = 两个动作来回打转，
+// 同动作连败/停滞指纹都查不到这种（每步都"成功"、状态还在变）。
+// 有物品收益的交替（如挖一块捡一块）不算循环。
+function pingPongCycles(recent) { // recent: [{sig, gained}]，返回往返周期数 0/2/3
+  for (const cycles of [3, 2]) {
+    const tail = recent.slice(-cycles * 2)
+    if (tail.length < cycles * 2 || tail.some(x => x.gained)) continue
+    const a = tail[0].sig, b = tail[1].sig
+    if (a !== b && tail.every((x, i) => x.sig === (i % 2 ? b : a))) return cycles
+  }
+  return 0
+}
+
 async function agentLoop(bot, from, text) {
   if (!cfg.aiKey || !cfg.aiBase) { sayChat(bot, '没配 AI，只能用 !goto !come !follow !mine !stop !status'); return }
   const token = taskToken
@@ -878,6 +892,9 @@ async function agentLoop(bot, from, text) {
       if (taskGoal) log('[验收] 目标：新增 ' + taskGoal.target + ' 个「' + taskGoal.label + '」（基准库存 ' + taskGoal.baseline + '），完成时按背包验收')
     }
     let lastToolFailed = false, lastFailure = '', lastToolSig = '', failStreak = 0
+    let coarseTool = '', coarseFail = 0 // 同类动作连败（只微调坐标也算，吸收 Block-of-Thought coarse_sig）
+    const recentExec = [] // 最近执行签名+是否有物品收益，供往返循环检测
+    const invTotal = () => { try { return bot.inventory.items().reduce((s, i) => s + i.count, 0) } catch { return 0 } }
     const stallSeen = new Map() // 停滞指纹计数（吸收 MemorySmith Replan Governor）：动作+世界状态都没变=原地打转
     const stateFp = () => { try { const p = bot.entity.position; const inv = bot.inventory.items().map(i => i.name + ':' + i.count).sort().join(','); return [p.x.toFixed(0), p.y.toFixed(0), p.z.toFixed(0), Math.round(bot.health || 0), Math.round(bot.food || 0), inv].join('|') } catch { return '' } }
     if (taskLike && !text.startsWith('[续跑]')) saveCheckpoint('任务开始')
@@ -956,6 +973,7 @@ async function agentLoop(bot, from, text) {
       let result
       setStatus('调用工具 ' + out.tool)
       toolStartedAt = Date.now()
+      const invBefore = invTotal()
       try {
         if (!tool) throw new Error('没有这个工具: ' + out.tool)
         toolsUsed++; result = await runToolWithWatchdog(bot, out.tool, () => tool(bot, out.args || {}), out.args)
@@ -967,6 +985,11 @@ async function agentLoop(bot, from, text) {
       const sig = out.tool + JSON.stringify(out.args || {})
       failStreak = lastToolFailed && sig === lastToolSig ? failStreak + 1 : (lastToolFailed ? 1 : 0)
       lastToolSig = sig
+      coarseFail = lastToolFailed && out.tool === coarseTool ? coarseFail + 1 : (lastToolFailed ? 1 : 0)
+      coarseTool = out.tool
+      recentExec.push({ sig, gained: invTotal() > invBefore })
+      if (recentExec.length > 8) recentExec.splice(0, recentExec.length - 8)
+      const ppCycles = pingPongCycles(recentExec)
       // 停滞守卫：成功但世界状态（位置/血量/背包）没变地重复同一动作，同样是死循环（如反复 goto 同一点、collect 无掉落）
       const stallKey = sig + '@' + stateFp()
       const stallCount = (stallSeen.get(stallKey) || 0) + 1
@@ -977,6 +1000,14 @@ async function agentLoop(bot, from, text) {
       if (token !== taskToken) { log('[AI] 任务已被中断/断线，进度已存检查点，旧循环退出'); return }
       log(C.green + '[工具结果] ' + result + C.reset)
       history.push({ role: 'assistant', content: '调用工具 ' + out.tool + ' ' + JSON.stringify(out.args || {}) })
+      if (ppCycles >= 3) { // 警告后仍 A-B-A-B 零收益往返：停下汇报，不无限烧 API
+        const reply = '我卡住了：两个动作来回往返了 3 轮但背包一点没多（' + out.tool + '），先停下避免死循环，你看看要不要换个方法。'
+        history.push({ role: 'assistant', content: reply })
+        log(C.blue + '[回复] ' + reply + C.reset)
+        sayChat(bot, reply)
+        currentTask = ''; clearCheckpoint()
+        return
+      }
       if (stallCount >= 5) { // 警告后仍原地打转：主动停下汇报，不无限烧 API（ollaCraft 步数上限思路）
         const reply = '我卡住了：同一动作重复了 ' + stallCount + ' 次但位置和背包都没变化（' + out.tool + '），先停下避免死循环，你看看要不要换个方法。'
         history.push({ role: 'assistant', content: reply })
@@ -985,7 +1016,7 @@ async function agentLoop(bot, from, text) {
         currentTask = ''; clearCheckpoint()
         return
       }
-      history.push({ role: 'user', content: '[工具结果] ' + result + (failStreak >= 3 ? '\n[系统] 同一操作已连败 ' + failStreak + ' 次，禁止原样重试：换工具/换参数/先感知确认，做不到就汇报卡点。' : '') + (stallCount >= 3 ? '\n[系统] 你已在世界状态不变的情况下重复同一动作 ' + stallCount + ' 次，属于原地打转：立刻换工具/换目标/先感知，做不到就汇报卡点，不要再重复。' : '') })
+      history.push({ role: 'user', content: '[工具结果] ' + result + (failStreak >= 3 ? '\n[系统] 同一操作已连败 ' + failStreak + ' 次，禁止原样重试：换工具/换参数/先感知确认，做不到就汇报卡点。' : '') + (coarseFail >= 4 && failStreak < 3 ? '\n[系统] 同类动作 ' + out.tool + ' 已连败 ' + coarseFail + ' 次，不要只微调坐标/参数继续试：换工具、换区域或先感知确认，做不到就汇报卡点。' : '') + (ppCycles === 2 ? '\n[系统] 你正在两个动作之间来回往返（A-B-A-B）且背包零收益，属于往返死循环：严禁继续这两个动作，立刻换全新方向/目标或完全不同的工具打破循环。' : '') + (stallCount >= 3 ? '\n[系统] 你已在世界状态不变的情况下重复同一动作 ' + stallCount + ' 次，属于原地打转：立刻换工具/换目标/先感知，做不到就汇报卡点，不要再重复。' : '') })
       await compressIfNeeded()
     }
     log(C.blue + '[回复] 这事有点复杂，我先做到这，你看看还差啥' + C.reset)
