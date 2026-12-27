@@ -265,14 +265,27 @@ function toolTimeoutMs(name, a) {
   if (['goto', 'come', 'move_away', 'go_surface', 'flee', 'collect_items'].includes(name)) return 180000
   return 90000
 }
+// 工具协作取消（吸收 bigph00t/hermescraft 的 task-id 守卫：只有 id 仍是
+// 当前的任务其结果才算数）：旧 watchdog 超时只是 race 先 reject，底层
+// mine/collect/attack 循环没人取消，变僵尸继续寻路挖矿，和下一步工具
+// 抢 pathfinder；主人喊停同理（taskToken 只拦 agent 循环，拦不住工具循环）。
+// 现在每次工具调用发一个世代号，超时/喊停/断线就作废世代，循环工具每轮
+// 自查、gotoNear 每秒自查，僵尸在下一轮自己退出。
+let toolGen = 0
+function toolCancelled(bot, gen) { return gen !== undefined && bot._toolGen !== gen }
 async function runToolWithWatchdog(bot, name, fn, args) {
   const ms = toolTimeoutMs(name, args)
+  const gen = ++toolGen
+  bot._toolGen = gen
   let timer
+  const work = Promise.resolve().then(fn)
+  work.catch(() => {}) // 超时后僵尸的迟到拒绝不算未处理异常（防 Termux 进程被打崩）
   try {
     return await Promise.race([
-      fn(),
+      work,
       new Promise((_, reject) => { timer = setTimeout(() => {
-        try { bot.pathfinder.setGoal(null); bot.clearControlStates() } catch {}
+        if (bot._toolGen === gen) bot._toolGen = ++toolGen // 作废世代，僵尸循环自退
+        try { bot.pathfinder.setGoal(null); bot.clearControlStates(); bot.stopDigging() } catch {}
         reject(new Error(name + ' 执行超时(' + Math.round(ms / 1000) + 's)已强制中断，换个方法或先确认位置再重试'))
       }, ms) })
     ])
@@ -508,6 +521,7 @@ async function gotoNear(bot, pos, range) {
   // 不许假报到达。主人喊停（taskToken 变）绝不重试。
   const r = range ?? 2
   const token = taskToken
+  const gen = bot._toolGen
   bot._edgeStop = null
   const dist = () => bot.entity ? bot.entity.position.distanceTo(pos) : Infinity
   const remembered = dist() > r + 2 ? recentUnreachable(pos, bot.entity?.position) : null
@@ -517,6 +531,7 @@ async function gotoNear(bot, pos, range) {
     let lastPos = bot.entity ? bot.entity.position.clone() : null, lastMoved = Date.now()
     const stuck = new Promise((_, reject) => {
       timer = setInterval(() => {
+        if (toolCancelled(bot, gen)) { clearInterval(timer); reject(new Error('CANCELLED')); return }
         const d = dist(), now = Date.now()
         if (d < best - 1) { best = d; lastProgress = now }
         if (bot.entity && lastPos && bot.entity.position.distanceTo(lastPos) > 0.3) { lastPos = bot.entity.position.clone(); lastMoved = now }
@@ -541,7 +556,7 @@ async function gotoNear(bot, pos, range) {
       if (attempt || token !== taskToken) { if (token === taskToken) rememberUnreachable(pos, bot.entity?.position, '寻路结束但没真正到达'); throw new Error('寻路结束但没真正到达（还差约 ' + Math.round(dist()) + ' 格），可能被堵或目标不可达；换个目标或先感知周围找路') }
       log('[寻路] 返回但未到达，自动重新寻路一次')
     } catch (e) {
-      if (token !== taskToken) throw e // 主人已喊停，不重试
+      if (token !== taskToken || toolCancelled(bot, gen)) throw new Error('已取消（喊停/超时），停止寻路') // 主人已喊停或工具已超时，不重试
       if (!/^(STUCK|EDGE):/.test(e.message || '')) throw e
       const edge = e.message.startsWith('EDGE:')
       if (attempt) { rememberUnreachable(pos, bot.entity?.position, edge ? '前方悬崖刹停' : '重规划后仍卡住'); throw new Error(edge
@@ -627,7 +642,9 @@ const tools = {
     // 不再对同一块不可达的矿每轮白等 20s 寻路超时、循环 count 次才返回。
     const dead = new Set(); let fails = 0
     const keyOf = p => p.x + ',' + p.y + ',' + p.z
+    const gen = bot._toolGen
     for (let i = 0; i < count && fails < 5; i++) {
+      if (toolCancelled(bot, gen)) throw new Error('已取消（喊停/超时），停止挖掘，已挖 ' + done + ' 个')
       const spots = bot.findBlocks({ matching: ids, maxDistance: 48, count: 16 })
       const spot = spots.find(p => !dead.has(keyOf(p)))
       if (!spot) break
@@ -645,7 +662,9 @@ const tools = {
     // 同 mine 的失败黑名单：够不着的掉落物（坑里/水下/墙后）只试一次就跳过，
     // 不再对同一件每轮白等 20s 寻路超时；没真走到跟前不算捡到。
     let n = 0; const tried = new Set()
+    const gen = bot._toolGen
     for (let i = 0; i < 20; i++) {
+      if (toolCancelled(bot, gen)) throw new Error('已取消（喊停/超时），停止捡拾')
       const drop = Object.values(bot.entities).find(e => e && e.name === 'item' && e.position && !tried.has(e.id) && e.position.distanceTo(bot.entity.position) <= 16)
       if (!drop) break
       tried.add(drop.id)
@@ -693,7 +712,9 @@ const tools = {
     if (weapon) await bot.equip(weapon, 'hand').catch(() => {})
     const name = target.name
     const t0 = Date.now()
+    const gen = bot._toolGen
     while (target.isValid && Date.now() - t0 < 20000) {
+      if (toolCancelled(bot, gen)) throw new Error('已取消（喊停/超时），停止攻击')
       if (target.position.distanceTo(bot.entity.position) > 3) await gotoNear(bot, target.position, 2).catch(() => {})
       await bot.lookAt(target.position.offset(0, target.height * 0.8, 0), true).catch(() => {})
       bot.attack(target)
@@ -847,7 +868,9 @@ const tools = {
   },
   async dig_down(bot, a) {
     const depth = Math.min(+(a.depth || 5), 30); let dug = 0
+    const gen = bot._toolGen
     for (let i = 0; i < depth; i++) {
+      if (toolCancelled(bot, gen)) throw new Error('已取消（喊停/超时），停止下挖，已挖 ' + dug + ' 格')
       const below = bot.blockAt(bot.entity.position.offset(0, -1, 0))
       if (!below || below.name === 'air' || /lava|water/.test(below.name)) break
       if (bot.canDigBlock(below)) { await equipBestTool(bot, below); await bot.dig(below); dug++ }
@@ -1231,13 +1254,14 @@ async function agentLoop(bot, from, text) {
 }
 function stopAll(bot) {
   taskToken++
+  bot._toolGen = ++toolGen // 作废当前工具世代：挖矿/捡拾/寻路循环下一轮自退，不再喊停后还继续干
   msgQueue.length = 0
   currentTask = ''; selfResumeCount = 99; clearCheckpoint() // 动作管理器：主人喊停，取消续跑并清检查点
   agentRunning = false
   queueRunning = false // 停止后队列解锁，新消息不再误判排队
   toolStartedAt = 0
   setStatus('')
-  try { bot.pathfinder.setGoal(null); bot.clearControlStates() } catch {}
+  try { bot.pathfinder.setGoal(null); bot.clearControlStates(); bot.stopDigging() } catch {}
   log('[AI] 已停止当前任务')
   sayChat(bot, '停了')
 }
@@ -1444,7 +1468,7 @@ function start() {
     clearInterval(bot._afk); clearInterval(bot._auto)
     if (agentRunning && currentTask) { // 长任务被断线打断：检查点已落盘，作废旧循环，重连后自动续跑
       saveCheckpoint('断线中断，等待重连后继续')
-      taskToken++; agentRunning = false; queueRunning = false; toolStartedAt = 0; setStatus('')
+      taskToken++; bot._toolGen = ++toolGen; agentRunning = false; queueRunning = false; toolStartedAt = 0; setStatus('')
       try { bot.pathfinder.setGoal(null); bot.clearControlStates() } catch {}
       log('[自主] 断线打断任务，已存检查点，重连后自动继续：' + currentTask)
     }
