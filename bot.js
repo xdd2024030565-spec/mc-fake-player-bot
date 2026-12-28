@@ -1154,6 +1154,41 @@ function staleReasons(before, now) { // 纯函数：两份快照对比，返回�
   return reasons
 }
 
+// 工具参数派发前校验（吸收 TheMasonX/MemorySmith.Agent ToolDispatcher 的
+// schema validation at dispatch boundary）：旧逻辑不校验就执行，模型漏给/
+// 给错坐标时 goto/place_block 拿 Vec3(NaN) 寻路挂到 watchdog 超时、还计
+// 连败，三次就把长任务误杀；未知工具名同样计连败。现在派发前按必填项
+// 校验（数字字符串容忍、空/NaN/非数字拒绝），不合格不执行、不计连败/
+// 停滞，只把确切错误喂回模型改参数重出（连错 3 次才停下汇报）。
+const TOOL_REQUIRED_ARGS = { // 值：[参数名, 类型]，类型 num=有限数字 str=非空字符串
+  goto: [['x', 'num'], ['y', 'num'], ['z', 'num']],
+  place_block: [['block', 'str'], ['x', 'num'], ['y', 'num'], ['z', 'num']],
+  mine: [['block', 'str']], interact_block: [['block', 'str']],
+  craft: [['item', 'str']], equip: [['item', 'str']], smelt: [['item', 'str']],
+  discard: [['item', 'str']], read_book: [['item', 'str']],
+  open_chest_deposit: [['item', 'str']], open_chest_withdraw: [['item', 'str']],
+  give_item: [['item', 'str']], server_command: [['cmd', 'str']],
+  say: [['text', 'str']], remember: [['fact', 'str']], forget: [['keyword', 'str']]
+}
+const TOOL_OPTIONAL_NUMS = { mine: ['count'], craft: ['count'], smelt: ['count'], discard: ['count'], give_item: ['count'], open_chest_deposit: ['count'], open_chest_withdraw: ['count'], wait: ['seconds'], move_away: ['distance'], dig_down: ['depth'] }
+function validateToolArgs(name, args, knownTools) { // 纯函数：合法返回 null，否则返回给模型看的错误说明
+  if (knownTools && !knownTools[name]) return '没有这个工具「' + name + '」，可用工具：' + Object.keys(knownTools).join(', ')
+  const a = (args && typeof args === 'object') ? args : {}
+  for (const [key, type] of (TOOL_REQUIRED_ARGS[name] || [])) {
+    const v = a[key]
+    if (type === 'num') {
+      if (v === undefined || v === null || v === '' || !Number.isFinite(+v)) return name + ' 的参数 ' + key + ' 必须是数字（收到 ' + JSON.stringify(v === undefined ? null : v) + '），坐标要给全 x,y,z 三个数'
+      if ((key === 'x' || key === 'z') && Math.abs(+v) > 30000000) return name + ' 的参数 ' + key + '=' + v + ' 超出世界范围'
+      if (key === 'y' && (+v < -128 || +v > 1024)) return name + ' 的参数 y=' + v + ' 超出合理高度范围（-128~1024）'
+    } else if (typeof v !== 'string' || !v.trim()) return name + ' 的参数 ' + key + ' 必须是非空字符串（收到 ' + JSON.stringify(v === undefined ? null : v) + '）'
+  }
+  for (const key of (TOOL_OPTIONAL_NUMS[name] || [])) {
+    const v = a[key]
+    if (v !== undefined && v !== null && v !== '' && (!Number.isFinite(+v) || +v < 0)) return name + ' 的参数 ' + key + ' 必须是非负数字（收到 ' + JSON.stringify(v) + '）'
+  }
+  return null
+}
+
 async function agentLoop(bot, from, text) {
   if (!cfg.aiKey || !cfg.aiBase) { sayChat(bot, '没配 AI，只能用 !goto !come !follow !mine !stop !status'); return }
   const token = taskToken
@@ -1165,7 +1200,7 @@ async function agentLoop(bot, from, text) {
   try {
     await modelReady
     await compressIfNeeded()
-    let toolsUsed = 0, nudges = 0, formatRetries = 0, emptyRetries = 0, reportNudges = 0, postReplans = 0, staleRejects = 0
+    let toolsUsed = 0, nudges = 0, formatRetries = 0, emptyRetries = 0, reportNudges = 0, postReplans = 0, staleRejects = 0, argRetries = 0
     // 验收目标：新任务现记背包基准；续跑从检查点恢复基准，避免把旧库存算成新进度
     if (taskLike) {
       if (!text.startsWith('[续跑]')) { taskGoal = parseGoal(text); if (taskGoal) taskGoal.baseline = countGoal(bot, taskGoal) }
@@ -1257,6 +1292,23 @@ async function agentLoop(bot, from, text) {
         return
       }
       const tool = tools[out.tool]
+      // 参数派发前校验：不合格不执行、不计连败，把确切错误喂回改参数（见 validateToolArgs）
+      const argError = validateToolArgs(out.tool, out.args, tools)
+      if (argError) {
+        argRetries++
+        if (argRetries <= 3) {
+          log(C.gray + '[系统] 工具参数不合格未执行（第' + argRetries + '次）：' + argError + C.reset)
+          history.push({ role: 'user', content: '[系统] 刚才的工具调用参数不合格，没有执行，也不算失败：' + argError + '。按 !命令(参数) 格式改正参数后重新输出这一步，坐标/数量必须是纯数字。' })
+          continue
+        }
+        const reply = '我连续几次把工具参数写错了（' + argError + '），先停在这里，你再说一次我重做。'
+        history.push({ role: 'assistant', content: reply })
+        log(C.blue + '[回复] ' + reply + C.reset)
+        sayChat(bot, reply)
+        currentTask = ''; clearCheckpoint()
+        return
+      }
+      argRetries = 0
       // 过期计划守卫：思考期间世界已大变，这一步作废，看新感知重决策；
       // 连续作废 3 次后放行，防被持续推搡时活锁（生存反射在循环顶先跑）
       if (tool && !STALE_EXEMPT.has(out.tool) && staleRejects < 3) {
@@ -1408,6 +1460,9 @@ async function runDirect(bot, from, text) { // !指令走工具，返回是否�
     pure: async () => { bot.chat('/purelist add ' + cfg.owner); setTimeout(() => bot.chat('/pure'), 1000); return '切换纯净模式' }
   }
   if (!direct[cmd]) return false
+  const directArgs = { goto: { x: p[0], y: p[1], z: p[2] }, mine: { block: p[0], count: p[1] } }[cmd]
+  const directError = directArgs ? validateToolArgs(cmd, directArgs, tools) : null
+  if (directError) { sayChat(bot, '参数不对：' + directError + '。用法：!goto x y z / !mine 方块 数量'); return true } // 防 !goto 缺坐标拿 NaN 寻路挂死
   setStatus('调用工具 !' + cmd); toolStartedAt = Date.now()
   try { const r = await runToolWithWatchdog(bot, cmd, direct[cmd], { count: p[1] }); if (r) { log(C.green + '[工具结果] ' + r + C.reset); sayChat(bot, r) } }
   catch (e) { log(C.green + '[工具结果] 失败: ' + translateError(e) + C.reset); sayChat(bot, '失败: ' + translateError(e)) }
