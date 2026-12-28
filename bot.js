@@ -156,8 +156,33 @@ let selfResumeCount = 0
 let aiResumeCount = 0 // AI 接口可重试故障（断网/超时/429/5xx）后自动续跑次数，工具成功即清零
 let taskToken = 0 // stop 时递增，中断当前任务循环
 
-// ---- 聊天队列：长消息按90字分段，每条间隔2.5秒，防服务器发言限速 ----
-let chatQueue = Promise.resolve()
+// ---- 聊天队列：长消息按90字分段，每条间隔3秒，防服务器发言限速 ----
+// 吸收 QingCheng3962/AI-Helper-In-Minecraft 的发出记账+同句熔断：旧队列无界，
+// 模型连发重复句/工具结果刷屏会排队几分钟，过期话迟到、还可能触发发言限速被踢
+// 打断长任务；/tpaccept、/tpa 等命令也排在聊天后面等，传送请求早过期了。
+// 现在：命令直发不排队；普通聊天队列上限6段（最多迟到约18秒，满了丢新段并记
+// 日志）；同一段20秒内重复直接熔断；发送时 bot 已不是当前连接（断线重连）就
+// 作废旧段，不拿死连接发、也不把旧任务的话带进新会话。
+let chatPending = []
+let chatSending = false
+const lastChatSentAt = new Map()
+function chatSuppressReason(chunk, isCmd, now, lastAt, pendingCount) { // 纯函数
+  if (isCmd) return ''
+  if (lastAt && now - lastAt < 20000) return 'duplicate'
+  if (pendingCount >= 6) return 'queue_full'
+  return ''
+}
+async function drainChatQueue() {
+  if (chatSending) return
+  chatSending = true
+  try {
+    while (chatPending.length) {
+      const { bot, c } = chatPending.shift()
+      if (bot === currentBot) { try { bot.chat(c) } catch {} }
+      await new Promise(r => setTimeout(r, 3000))
+    }
+  } finally { chatSending = false }
+}
 function sayChat(bot, text) {
   // 清洗非法字符：换行/控制符/§颜色码/零宽字符会触发服务器踢出
   let s = String(text || '')
@@ -166,12 +191,19 @@ function sayChat(bot, text) {
     .replace(/\s+/g, ' ').trim()
   if (!s) return
   const isCmd = s.startsWith('/')
-  if (!isCmd && s.length > 180) s = s.slice(0, 177) + '...'
+  if (isCmd) { try { bot.chat(s.slice(0, 256)) } catch {}; return }
+  if (s.length > 180) s = s.slice(0, 177) + '...'
   const chunks = []
   for (let i = 0; i < s.length; i += 90) chunks.push(s.slice(i, i + 90))
+  const now = Date.now()
   for (const c of chunks.slice(0, 2)) {
-    chatQueue = chatQueue.then(async () => { try { bot.chat(c) } catch {}; await new Promise(r => setTimeout(r, 3000)) }).catch(() => {})
+    const reason = chatSuppressReason(c, false, now, lastChatSentAt.get(c), chatPending.length)
+    if (reason) { log('[聊天熔断] ' + reason + '，丢弃: ' + c.slice(0, 40)); continue }
+    lastChatSentAt.set(c, now)
+    chatPending.push({ bot, c })
   }
+  if (lastChatSentAt.size > 100) for (const [k, v] of lastChatSentAt) if (now - v >= 20000) lastChatSentAt.delete(k)
+  drainChatQueue()
 }
 
 // ---- 长期记忆 memory.json ----
@@ -1752,6 +1784,7 @@ function start() {
     }
   })
   bot.on('whisper', (from, text) => {
+    if (from === bot.username) return // 服务器回显自己私聊时不自触发（同 chat 的回声守卫）
     if (cfg.owner && from === cfg.owner) aiCommand(bot, from, text)
     else { log(C.gray + '私聊 <' + from + '> ' + text + C.reset); aiReply(bot, from, text) }
   })
