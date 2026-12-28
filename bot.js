@@ -383,6 +383,45 @@ function interruptForWorldEvent(bot, kind, text) {
   cancelToolSideEffects(bot)
   log('[自主] 世界事件打断当前工具：' + text)
 }
+
+// 复活看门狗（吸收 yc-software/minecraft-agent-harness src/body/respawn.js
+// 的 generation 守卫 + recoveryTimeout：死亡后不是发一次 respawn 就算完，
+// 要等 spawn 确认才算恢复，超时要有动作）：旧逻辑死亡后 2 秒只发一次
+// respawn，包被吞/服务器延迟/Dialog 挡住时假人一直躺尸，agent 循环还
+// 继续发工具，每步都失败计连败把长任务误杀。现在世代号守卫下退避重试
+// 复活（最多 20 次约 2 分钟），spawn 确认或断线即作废旧计时器，防旧
+// 连接的计时器对新连接乱发；agent 循环顶等复活确认再决策，不烧连败。
+function respawnRetryDelay(tries) { return tries < 3 ? 3000 : 8000 } // 纯函数
+function startRespawnWatchdog(bot) {
+  const gen = bot._respawnGen = (bot._respawnGen || 0) + 1
+  bot._dead = true
+  let tries = 0
+  const attempt = () => {
+    if (bot !== currentBot || bot._respawnGen !== gen) return
+    if (bot.health > 0) { bot._dead = false; return }
+    if (++tries > 20) { log('[自主] 复活重试 20 次仍未确认，停下等主人处理（任务检查点已保留）'); return }
+    try { bot.respawn() } catch {}
+    if (tries > 1) log('[自主] 复活未确认，第 ' + tries + ' 次重试')
+    bot._respawnTimer = setTimeout(attempt, respawnRetryDelay(tries))
+  }
+  clearTimeout(bot._respawnTimer)
+  bot._respawnTimer = setTimeout(attempt, 2000)
+}
+function confirmRespawn(bot) {
+  bot._respawnGen = (bot._respawnGen || 0) + 1
+  clearTimeout(bot._respawnTimer)
+  bot._dead = false
+}
+async function waitForRespawn(bot, token) { // 死着就等复活确认，最多 60 秒
+  if (!(bot.health != null && bot.health <= 0)) return true
+  log('[自主] 已死亡，等复活确认后再继续任务（不发工具、不计连败）')
+  for (let i = 0; i < 60; i++) {
+    await new Promise(r => setTimeout(r, 1000))
+    if (token !== taskToken || bot !== currentBot) return false
+    if (bot.health > 0) { log('[自主] 复活确认，继续任务'); return true }
+  }
+  return bot.health > 0
+}
 async function compressIfNeeded() {
   const total = history.reduce((n, m) => n + m.content.length, 0) + summary.length
   if (total <= 12000 || history.length < 4) return
@@ -1239,6 +1278,10 @@ async function agentLoop(bot, from, text) {
     if (taskLike && !text.startsWith('[续跑]')) saveCheckpoint('任务开始')
     for (let step = 0; ; step++) { // 无轮数限制，做到完成或主人喊停
       if (token !== taskToken) { log('[AI] 任务被中断'); setStatus(''); return }
+      if (!(await waitForRespawn(bot, token))) { // 60 秒没复活：保留检查点停下，不躺尸烧连败/烧 API
+        if (token === taskToken && bot === currentBot) { log('[自主] 等复活超时，任务检查点保留，复活后重发指令即可续'); sayChat(bot, '我死了还没复活成功，任务先存着，复活后你喊我继续。') }
+        setStatus(''); return
+      }
       const reflex = await survivalReflex(bot)
       if (reflex) history.push({ role: 'user', content: '[系统] 生存反射：' + reflex + '继续原任务。' })
       const supply = supplyWatch(bot)
@@ -1702,12 +1745,13 @@ function start() {
     log('死亡（' + where + '），自动复活')
     interruptForWorldEvent(bot, 'death', '我死了，死亡地点' + where + '，掉落物可能在那里；复活后先确认位置和背包，决定回去捡还是继续原任务')
     if (currentTask) saveCheckpoint('死亡于' + where + '，复活后继续')
-    setTimeout(() => bot.respawn(), 2000)
+    startRespawnWatchdog(bot)
   })
+  bot.on('spawn', () => confirmRespawn(bot)) // 复活确认：作废复活重试计时器
   bot.on('kicked', (r) => log('被踢:', r))
   bot.on('error', (e) => log('错误:', e.message))
   bot.on('end', (reason) => {
-    clearInterval(bot._afk); clearInterval(bot._auto)
+    clearInterval(bot._afk); clearInterval(bot._auto); confirmRespawn(bot) // 断线作废复活计时器，防旧连接乱发
     if (agentRunning && currentTask) { // 长任务被断线打断：检查点已落盘，作废旧循环，重连后自动续跑
       saveCheckpoint('断线中断，等待重连后继续')
       taskToken++; bot._toolGen = ++toolGen; agentRunning = false; queueGen++; queueRunning = false; toolStartedAt = 0; setStatus('')
