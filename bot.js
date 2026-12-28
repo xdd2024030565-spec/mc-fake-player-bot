@@ -302,6 +302,7 @@ async function runToolWithWatchdog(bot, name, fn, args) {
   const ms = toolTimeoutMs(name, args)
   const gen = ++toolGen
   bot._toolGen = gen
+  bot._currentTool = name // 供残血紧急守卫判断当前工具是否豁免（吃/逃）
   let timer
   const work = Promise.resolve().then(fn)
   work.catch(() => {}) // 超时后僵尸的迟到拒绝不算未处理异常（防 Termux 进程被打崩）
@@ -314,7 +315,23 @@ async function runToolWithWatchdog(bot, name, fn, args) {
         reject(new Error(name + ' 执行超时(' + Math.round(ms / 1000) + 's)已强制中断，换个方法或先确认位置再重试'))
       }, ms) })
     ])
-  } finally { clearTimeout(timer) }
+  } finally { clearTimeout(timer); if (bot._toolGen === gen) bot._currentTool = '' }
+}
+// 残血紧急守卫（吸收 celestislab/Clotho src/reflex/safety-guard.ts +
+// body/minecraft-body.ts：health 事件独立于规划器监听，残血立刻
+// emergency-stop 清控制/寻路，不等当前目标跑完）：旧逻辑只有单次大掉血
+// （≥8 或残血掉≥4）才打断长工具，岩浆/溺水/中毒/小怪连啃这种每下
+// <4 的持续掉血能把血慢慢磨到见底，mine 还在继续挖、生存反射要等
+// 工具结束才轮到。现在血量边沿跌破 6、或 ≤4 还在继续掉时，立刻作废
+// 当前工具（任务/检查点保留），下一步先吃/逃；正在吃/逃本身豁免，
+// 15 秒冷却防与大掉血打断重复触发。
+function emergencyHealthReason(prev, hp, currentTool, toolRunning, now = Date.now(), lastAt = 0) { // 纯函数
+  if (!toolRunning || hp <= 0 || prev == null) return ''
+  if (currentTool === 'eat' || currentTool === 'flee') return ''
+  if (now - lastAt <= 15000) return ''
+  if (prev > 6 && hp <= 6) return '血量跌破危险线（' + Math.round(prev) + '→' + Math.round(hp) + '，持续小额掉血），先吃/逃/脱离伤害源再继续原任务'
+  if (hp <= 4 && hp < prev) return '残血还在掉（' + Math.round(prev) + '→' + Math.round(hp) + '），先吃/逃/脱离伤害源再继续原任务'
+  return ''
 }
 // 世界事件收件箱（吸收 wenwen3568/dsh-minecraft-bot src/watchdog.mjs+wait.mjs：
 // 运行中不硬打断模型、事件在下一步边界注入；但等待/长工具不能堵住它等的事）：
@@ -1580,6 +1597,12 @@ function start() {
     if ((drop >= 8 || (hp <= 6 && drop >= 4)) && now - lastHealthInterruptAt > 15000) {
       lastHealthInterruptAt = now
       interruptForWorldEvent(bot, 'damage', '刚受到重创，血量 ' + Math.round(prev) + '→' + Math.round(hp) + '，先吃/逃/确认攻击者再继续')
+      return
+    }
+    const emergency = emergencyHealthReason(prev, hp, bot._currentTool || '', toolStartedAt > 0, now, lastHealthInterruptAt)
+    if (emergency) {
+      lastHealthInterruptAt = now
+      interruptForWorldEvent(bot, 'damage', emergency)
     }
   })
   bot.on('death', () => {
