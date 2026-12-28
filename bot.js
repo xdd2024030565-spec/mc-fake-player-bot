@@ -383,6 +383,17 @@ function interruptForWorldEvent(bot, kind, text) {
   cancelToolSideEffects(bot)
   log('[自主] 世界事件打断当前工具：' + text)
 }
+// 打断判定不看结果文本（吸收 Lh1314-China/dsh-shiori-mc lib/body.mjs
+// auto() 的教训：看门狗在最后一步期间触发也不能被「跑完」吞掉）：旧逻辑
+// 只认结果含「已取消/CANCELLED」，不查世代的工具（craft/equip/smelt/
+// sleep 等）执行中死亡/被传送/重创后照样返回成功字符串，被当真成功计
+// 进度、清连败、存检查点，模型按假成功继续；返回普通失败文本时又被计
+// 连败误杀长任务。改按打断时间戳判定：工具开始后发生过世界事件打断，
+// 无论结果怎么写都算被打断——不计连败/停滞/往返，结果标注可能未完成，
+// 模型先核实最新状态再决定。事件在工具开始前的不算（已在上一步注入）。
+function toolInterruptedByEvent(interruptAt, toolStartAt) { // 纯函数
+  return interruptAt > 0 && toolStartAt > 0 && interruptAt >= toolStartAt
+}
 
 // 复活看门狗（吸收 yc-software/minecraft-agent-harness src/body/respawn.js
 // 的 generation 守卫 + recoveryTimeout：死亡后不是发一次 respawn 就算完，
@@ -1394,10 +1405,10 @@ async function agentLoop(bot, from, text) {
         if (!tool) throw new Error('没有这个工具: ' + out.tool)
         toolsUsed++; result = await runToolWithWatchdog(bot, out.tool, () => tool(bot, out.args || {}), out.args)
       } catch (e) { result = '失败: ' + translateError(e) }
-      const eventInterrupted = lastEventInterruptAt >= toolStartLocal && /已取消|CANCELLED/.test(result)
+      const eventInterrupted = toolInterruptedByEvent(lastEventInterruptAt, toolStartLocal)
       lastToolFailed = result.startsWith('失败:') && !eventInterrupted
       if (lastToolFailed) lastFailure = result.slice(3)
-      else { aiResumeCount = 0; staleRejects = 0 } // 有一步真成功：接口恢复、世界稳定，续跑/过期作废额度清零
+      else if (!eventInterrupted) { aiResumeCount = 0; staleRejects = 0 } // 有一步真成功：接口恢复、世界稳定，续跑/过期作废额度清零；被事件打断的「成功」不算
       // 无进展守卫：同一工具同参数连败 3 次，禁止原样重试，逼模型换方法或汇报
       const sig = out.tool + JSON.stringify(out.args || {})
       // 被世界事件打断不是工具失败：不计连败/同类连败/错误签名/往返/停滞，防误判卡死停任务
@@ -1417,7 +1428,7 @@ async function agentLoop(bot, from, text) {
       if (!eventInterrupted) stallSeen.set(stallKey, stallCount)
       if (stallSeen.size > 200) stallSeen.clear()
       toolStartedAt = 0
-      if (taskLike) saveCheckpoint(out.tool + ': ' + result)
+      if (taskLike) saveCheckpoint(out.tool + ': ' + result + (eventInterrupted ? '（被世界事件打断，可能未完成，续跑先核实）' : ''))
       if (token !== taskToken) { log('[AI] 任务已被中断/断线，进度已存检查点，旧循环退出'); return }
       log(C.green + '[工具结果] ' + result + C.reset)
       history.push({ role: 'assistant', content: '调用工具 ' + out.tool + ' ' + JSON.stringify(out.args || {}) })
@@ -1445,7 +1456,7 @@ async function agentLoop(bot, from, text) {
         currentTask = ''; clearCheckpoint()
         return
       }
-      history.push({ role: 'user', content: '[工具结果] ' + result + (eventInterrupted ? '（被世界事件打断，不是工具本身失败，事件见下一条系统消息）' : '') + (errSigStreak === 2 ? '\n[系统] 同一工具已两次报同一个错误，换坐标/换参数没用：先补前置条件（缺工具就先合成、不可达就换区域）或换完全不同的工具，再失败一次我会停下汇报。' : '') + (failStreak >= 3 ? '\n[系统] 同一操作已连败 ' + failStreak + ' 次，禁止原样重试：换工具/换参数/先感知确认，做不到就汇报卡点。' : '') + (coarseFail >= 4 && failStreak < 3 ? '\n[系统] 同类动作 ' + out.tool + ' 已连败 ' + coarseFail + ' 次，不要只微调坐标/参数继续试：换工具、换区域或先感知确认，做不到就汇报卡点。' : '') + (ppCycles === 2 ? '\n[系统] 你正在两个动作之间来回往返（A-B-A-B）且背包零收益，属于往返死循环：严禁继续这两个动作，立刻换全新方向/目标或完全不同的工具打破循环。' : '') + (stallCount >= 3 ? '\n[系统] 你已在世界状态不变的情况下重复同一动作 ' + stallCount + ' 次，属于原地打转：立刻换工具/换目标/先感知，做不到就汇报卡点，不要再重复。' : '') })
+      history.push({ role: 'user', content: '[工具结果] ' + result + (eventInterrupted ? '（执行期间发生世界事件打断：此结果可能未真正完成、状态已变，不要直接当成功，先按下一条事件和最新感知核实再继续；这不算工具本身失败）' : '') + (errSigStreak === 2 ? '\n[系统] 同一工具已两次报同一个错误，换坐标/换参数没用：先补前置条件（缺工具就先合成、不可达就换区域）或换完全不同的工具，再失败一次我会停下汇报。' : '') + (failStreak >= 3 ? '\n[系统] 同一操作已连败 ' + failStreak + ' 次，禁止原样重试：换工具/换参数/先感知确认，做不到就汇报卡点。' : '') + (coarseFail >= 4 && failStreak < 3 ? '\n[系统] 同类动作 ' + out.tool + ' 已连败 ' + coarseFail + ' 次，不要只微调坐标/参数继续试：换工具、换区域或先感知确认，做不到就汇报卡点。' : '') + (ppCycles === 2 ? '\n[系统] 你正在两个动作之间来回往返（A-B-A-B）且背包零收益，属于往返死循环：严禁继续这两个动作，立刻换全新方向/目标或完全不同的工具打破循环。' : '') + (stallCount >= 3 ? '\n[系统] 你已在世界状态不变的情况下重复同一动作 ' + stallCount + ' 次，属于原地打转：立刻换工具/换目标/先感知，做不到就汇报卡点，不要再重复。' : '') })
       await compressIfNeeded()
     }
     log(C.blue + '[回复] 这事有点复杂，我先做到这，你看看还差啥' + C.reset)
@@ -1528,7 +1539,8 @@ async function runDirect(bot, from, text) { // !指令走工具，返回是否�
   const directError = directArgs ? validateToolArgs(cmd, directArgs, tools) : null
   if (directError) { sayChat(bot, '参数不对：' + directError + '。用法：!goto x y z / !mine 方块 数量'); return true } // 防 !goto 缺坐标拿 NaN 寻路挂死
   setStatus('调用工具 !' + cmd); toolStartedAt = Date.now()
-  try { const r = await runToolWithWatchdog(bot, cmd, direct[cmd], { count: p[1] }); if (r) { log(C.green + '[工具结果] ' + r + C.reset); sayChat(bot, r) } }
+  const directStart = toolStartedAt
+  try { const r = await runToolWithWatchdog(bot, cmd, direct[cmd], { count: p[1] }); if (r) { const msg = toolInterruptedByEvent(lastEventInterruptAt, directStart) ? r + '（但执行期间发生世界事件，可能没真正完成）' : r; log(C.green + '[工具结果] ' + msg + C.reset); sayChat(bot, msg) } }
   catch (e) { log(C.green + '[工具结果] 失败: ' + translateError(e) + C.reset); sayChat(bot, '失败: ' + translateError(e)) }
   toolStartedAt = 0; setStatus('')
   return true
