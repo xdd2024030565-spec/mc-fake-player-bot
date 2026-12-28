@@ -443,6 +443,13 @@ function toolInterruptedByEvent(interruptAt, toolStartAt) { // 纯函数
 // 复活（最多 20 次约 2 分钟），spawn 确认或断线即作废旧计时器，防旧
 // 连接的计时器对新连接乱发；agent 循环顶等复活确认再决策，不烧连败。
 function respawnRetryDelay(tries) { return tries < 3 ? 3000 : 8000 } // 纯函数
+// 连接看门狗（吸收 DRheEheAMGary/dsh-mc-client lib/headless/bot.js connect 的
+// 30s spawn 超时+serialize 串行）：旧逻辑除首连 4s 热身外，重连若卡在 spawn 前
+// 且不发 end/error 就永远挂着，长任务检查点永不续跑；旧连接迟到的 end 还会
+// 再排一次 start()，两个假人抢同一账号。现在每次连接 60s 没 spawn 就主动
+// 断开走退避重连（60s 给 Dialog 登录排队留足时间），end 只认当前连接且只处理一次。
+function spawnTimeoutDue(startedAt, now, spawned, isCurrent) { return isCurrent && !spawned && now - startedAt >= 60000 } // 纯函数
+function endEventStale(bot, cur) { return bot !== cur || !!bot._ended } // 纯函数
 function startRespawnWatchdog(bot) {
   const gen = bot._respawnGen = (bot._respawnGen || 0) + 1
   bot._dead = true
@@ -1689,6 +1696,13 @@ function start() {
   const bot = mineflayer.createBot(opts)
   currentBot = bot
   bot.loadPlugin(pathfinder)
+  const connectAt = Date.now()
+  bot._spawnTimer = setTimeout(() => {
+    if (spawnTimeoutDue(connectAt, Date.now(), !!bot.entity, bot === currentBot)) {
+      log('连接 60s 未进入世界，主动断开重连（任务检查点保留）')
+      try { bot.end() } catch {}
+    }
+  }, 60000)
 
   if (firstTry) { // 服务器首连常挂起，主动断开重连一次（实测规律）
     firstTry = false
@@ -1701,6 +1715,7 @@ function start() {
   })
 
   bot.once('spawn', () => {
+    clearTimeout(bot._spawnTimer)
     reconnectDelay = 5000
     const mv = new Movements(bot); mv.canDig = false // 防传送后区块未加载时 pathfinder digTime 空指针崩溃
     mv.maxDropDown = SAFE_DROP; mv.allowParkour = false // harness guards：不规划跳崖/跑酷路线，手机延迟下必摔
@@ -1832,6 +1847,9 @@ function start() {
   bot.on('kicked', (r) => log('被踢:', r))
   bot.on('error', (e) => log('错误:', e.message))
   bot.on('end', (reason) => {
+    clearTimeout(bot._spawnTimer)
+    if (endEventStale(bot, currentBot)) return // 旧连接迟到的 end / 重复 end：不杀新任务、不重复排重连
+    bot._ended = true
     clearInterval(bot._afk); clearInterval(bot._auto); confirmRespawn(bot) // 断线作废复活计时器，防旧连接乱发
     if (agentRunning && currentTask) { // 长任务被断线打断：检查点已落盘，作废旧循环，重连后自动续跑
       saveCheckpoint('断线中断，等待重连后继续')
