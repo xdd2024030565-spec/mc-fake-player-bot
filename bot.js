@@ -298,11 +298,30 @@ function toolTimeoutMs(name, a) {
 // 自查、gotoNear 每秒自查，僵尸在下一轮自己退出。
 let toolGen = 0
 function toolCancelled(bot, gen) { return gen !== undefined && bot._toolGen !== gen }
+// 残留窗口清理（吸收 G0Osey99/awesome-mineflayer-mcp src/bot/windows.ts
+// closeIfCurrent/assertNoWindow + action-locks.ts superseded 的 onCancel）：
+// 熔炉/箱子工具中途失败、watchdog 超时、喊停或 interact 开出服务器菜单后，
+// 窗口会一直开着；下一步 equip/craft/toss 的背包槽位点击会被服务器算到
+// 这个窗口上，点错菜单/挪错物品，长任务莫名 derail。本 bot 没有跨工具保留
+// 窗口的用法（箱子/熔炉都自开自关），所以取消/超时/新工具开始前先关残留
+// 窗口；只关仍是 currentWindow 的那个，服务器已换窗时不误关新窗。
+function closeWindowIfCurrent(bot, w) {
+  if (!bot || !w || bot.currentWindow !== w) return false
+  try { if (bot.closeWindow) bot.closeWindow(w); else if (w.close) w.close(); return true } catch { return false }
+}
+function closeCurrentWindow(bot) { return closeWindowIfCurrent(bot, bot && bot.currentWindow) }
+function cancelToolSideEffects(bot) { // 取消的统一收尾：停寻路/控制/挖掘 + 关残留窗口
+  try { bot.pathfinder.setGoal(null); bot.clearControlStates(); bot.stopDigging() } catch {}
+  closeCurrentWindow(bot)
+}
 async function runToolWithWatchdog(bot, name, fn, args) {
   const ms = toolTimeoutMs(name, args)
+  if (bot._currentTool) cancelToolSideEffects(bot) // 上一工具僵尸未退（超时/打断后）：新工具先收尾再开始，防抢 pathfinder/窗口
+  else closeCurrentWindow(bot) // 无工具在跑却有窗口开着 = 上一步残留/服务器菜单，先关再点背包
   const gen = ++toolGen
   bot._toolGen = gen
   bot._currentTool = name // 供残血紧急守卫判断当前工具是否豁免（吃/逃）
+  bot._currentToolGen = gen
   let timer
   const work = Promise.resolve().then(fn)
   work.catch(() => {}) // 超时后僵尸的迟到拒绝不算未处理异常（防 Termux 进程被打崩）
@@ -311,11 +330,11 @@ async function runToolWithWatchdog(bot, name, fn, args) {
       work,
       new Promise((_, reject) => { timer = setTimeout(() => {
         if (bot._toolGen === gen) bot._toolGen = ++toolGen // 作废世代，僵尸循环自退
-        try { bot.pathfinder.setGoal(null); bot.clearControlStates(); bot.stopDigging() } catch {}
+        cancelToolSideEffects(bot)
         reject(new Error(name + ' 执行超时(' + Math.round(ms / 1000) + 's)已强制中断，换个方法或先确认位置再重试'))
       }, ms) })
     ])
-  } finally { clearTimeout(timer); if (bot._toolGen === gen) bot._currentTool = '' }
+  } finally { clearTimeout(timer); if (bot._currentToolGen === gen) { bot._currentTool = ''; bot._currentToolGen = 0 } }
 }
 // 残血紧急守卫（吸收 celestislab/Clotho src/reflex/safety-guard.ts +
 // body/minecraft-body.ts：health 事件独立于规划器监听，残血立刻
@@ -361,7 +380,7 @@ function interruptForWorldEvent(bot, kind, text) {
   pushWorldEvent(kind, text)
   lastEventInterruptAt = Date.now()
   bot._toolGen = ++toolGen // 只作废当前工具，任务与检查点保留，下一步重决策
-  try { bot.pathfinder.setGoal(null); bot.clearControlStates(); bot.stopDigging() } catch {}
+  cancelToolSideEffects(bot)
   log('[自主] 世界事件打断当前工具：' + text)
 }
 async function compressIfNeeded() {
@@ -903,18 +922,19 @@ const tools = {
     if (!furnaceBlock) throw new Error('附近32格没有熔炉')
     await gotoNear(bot, furnaceBlock.position, 3)
     const furnace = await bot.openFurnace(furnaceBlock)
-    const input = bot.inventory.items().find(i => i.name === a.item)
-    if (!input) { furnace.close(); throw new Error('背包没有 ' + a.item) }
-    const fuel = bot.inventory.items().find(i => /coal|charcoal|_log|_planks|stick/.test(i.name))
-    if (!fuel) { furnace.close(); throw new Error('没有燃料（煤/木炭/原木/木板）') }
-    await furnace.putFuel(fuel.type, null, Math.min(fuel.count, 8))
-    await furnace.putInput(input.type, null, Math.min(input.count, +(a.count||1)))
-    const waitMs = Math.min(+(a.count||1), 8) * 10000 + 2000
-    await new Promise(r => setTimeout(r, waitMs))
-    let got = ''
-    try { const out = await furnace.takeOutput(); got = out ? out.name + 'x' + out.count : '还没烧好' } catch { got = '还没烧好，稍后再取' }
-    furnace.close()
-    return '熔炉烧制完成，取出: ' + got
+    try { // putFuel/putInput 中途抛错也要关窗，防残留窗口吃掉下一步背包点击
+      const input = bot.inventory.items().find(i => i.name === a.item)
+      if (!input) throw new Error('背包没有 ' + a.item)
+      const fuel = bot.inventory.items().find(i => /coal|charcoal|_log|_planks|stick/.test(i.name))
+      if (!fuel) throw new Error('没有燃料（煤/木炭/原木/木板）')
+      await furnace.putFuel(fuel.type, null, Math.min(fuel.count, 8))
+      await furnace.putInput(input.type, null, Math.min(input.count, +(a.count||1)))
+      const waitMs = Math.min(+(a.count||1), 8) * 10000 + 2000
+      await new Promise(r => setTimeout(r, waitMs))
+      let got = ''
+      try { const out = await furnace.takeOutput(); got = out ? out.name + 'x' + out.count : '还没烧好' } catch { got = '还没烧好，稍后再取' }
+      return '熔炉烧制完成，取出: ' + got
+    } finally { closeWindowIfCurrent(bot, furnace) }
   },
   async discard(bot, a) {
     const item = bot.inventory.items().find(i => i.name === a.item)
@@ -928,9 +948,10 @@ const tools = {
     if (!found) throw new Error('附近32格没有箱子')
     await gotoNear(bot, found.position, 3)
     const win = await bot.openContainer(bot.blockAt(found.position))
-    const items = win.containerItems().map(i => i.name + 'x' + i.count).join(', ') || '空'
-    win.close()
-    return '箱子内容: ' + items
+    try {
+      const items = win.containerItems().map(i => i.name + 'x' + i.count).join(', ') || '空'
+      return '箱子内容: ' + items
+    } finally { closeWindowIfCurrent(bot, win) }
   },
   async wait(bot, a) { const sec = Math.min(+(a.seconds || 5), 120); await new Promise(r => setTimeout(r, sec * 1000)); return '已等待 ' + sec + ' 秒' },
   async move_away(bot, a) {
@@ -1422,7 +1443,7 @@ function stopAll(bot) {
   queueRunning = false // 停止后队列解锁，新消息不再误判排队
   toolStartedAt = 0
   setStatus('')
-  try { bot.pathfinder.setGoal(null); bot.clearControlStates(); bot.stopDigging() } catch {}
+  cancelToolSideEffects(bot)
   log('[AI] 已停止当前任务')
   sayChat(bot, '停了')
 }
