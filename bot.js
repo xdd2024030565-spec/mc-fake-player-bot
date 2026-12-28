@@ -1501,10 +1501,25 @@ async function sideChat(bot, from, text) { // 任务执行中并行闲聊/问进
     if (r) { log(C.blue + '[回复] ' + r + C.reset); sayChat(bot, r) }
   } catch (e) { log('并行回复失败:', translateError(e)) }
 }
+// 重复指令去重（吸收 voxelborne src/brain/tasks/queue.ts add()：open 的同 goal
+// 不重复入队）。主人等急了把同一句任务连发两遍，旧逻辑第二遍排队，当前任务
+// 做完又整遍重做（量化任务基准重置、再挖一份）；现在正在执行或已排队的同
+// 指令直接忽略（只记日志不刷屏），做完后再发同一句仍正常执行。
+function normGoalText(s) { return String(s || '').toLowerCase().replace(/[\s，。！？、；：,.!?;:'"“”‘’()（）]/g, '') } // 纯函数
+function isDuplicateTask(text, runningTask, queuedTexts) { // 纯函数
+  const n = normGoalText(text)
+  if (n.length < 2) return false
+  if (runningTask && normGoalText(runningTask) === n) return true
+  return (queuedTexts || []).some(t => normGoalText(t) === n)
+}
 function aiCommand(bot, from, text) {
   text = String(text || '').trim()
   if (!text) return
   if (/^(stop|停|停下|别动|!stop|不|不要|别|取消)$/i.test(text)) return stopAll(bot)
+  if (isDuplicateTask(text, agentRunning ? currentTask : '', msgQueue.map(m => m.text))) {
+    log(C.cyan + '[主人] ' + text + '（与正在执行/已排队的指令相同，已忽略，不会重复做）' + C.reset)
+    return
+  }
   // 任务中插话：问句/闲聊并行回复；新任务指令才排队
   if (agentRunning && !text.startsWith('!') && !/^(去|来|挖|砍|做|跟|tp|传送|使用|打开|放|建|打|吃|睡)/.test(text)) {
     log(C.cyan + '[主人] ' + text + '（并行回复，任务继续）' + C.reset)
