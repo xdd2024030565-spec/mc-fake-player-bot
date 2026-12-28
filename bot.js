@@ -1045,26 +1045,51 @@ const tools = {
   },
   async status(bot) { return perception(bot) }
 }
+// 存取箱双边验收（吸收 Shreyas1860/Minecraft-Civilization-AI container.js
+// withdraw/depositItem：不信开窗时的乐观槽位状态，关窗等同步后读背包、
+// 重开同一箱子读箱内，两边增减都对上才算成功）。旧逻辑只信 deposit/
+// withdraw 的 Promise resolve，且数量被第一组堆叠截断（要存 100 只存
+// 一组 64 还报成功），长任务据此误判进度。chestAfter=null 表示重开失败、
+// 箱内侧未验，此时只按背包侧判定，避免误报失败导致重复存取。
+function chestTxVerdict(deposit, requested, playerBefore, playerAfter, chestBefore, chestAfter) { // 纯函数
+  const moved = deposit ? playerBefore - playerAfter : playerAfter - playerBefore
+  const chestMoved = chestAfter == null ? null : (deposit ? chestAfter - chestBefore : chestBefore - chestAfter)
+  return { ok: moved >= requested && (chestMoved == null || chestMoved >= requested), moved, chestMoved }
+}
 async function chestMove(bot, a, deposit) {
   const ids = ['chest', 'trapped_chest', 'barrel'].map(n => bot.registry.blocksByName[n]?.id).filter(Boolean)
   const found = bot.findBlock({ matching: ids, maxDistance: 48 })
   if (!found) throw new Error('附近48格没有箱子')
   await gotoNear(bot, found.position, 3)
-  const win = await bot.openContainer(bot.blockAt(found.position))
+  const gen = bot._toolGen
+  let win = await bot.openContainer(bot.blockAt(found.position))
+  const totalOf = (items, type) => items.filter(i => i.type === type).reduce((s, i) => s + i.count, 0)
   try {
-    if (deposit) {
-      const it = findItem(bot, a.item)
-      if (!it) throw new Error('背包里没有 ' + a.item)
-      const count = Math.min(parseInt(a.count || '1', 10) || 1, it.count)
-      await win.deposit(it.type, null, count)
-      return '已存入 ' + it.name + ' x' + count
+    const src = deposit ? findItem(bot, a.item)
+      : (win.containerItems().find(i => i.name === a.item) || win.containerItems().find(i => i.name.includes(a.item)))
+    if (!src) throw new Error((deposit ? '背包里没有 ' : '箱子里没有 ') + a.item)
+    const type = src.type, name = src.name
+    const available = totalOf(deposit ? bot.inventory.items() : win.containerItems(), type)
+    const count = Math.min(parseInt(a.count || '1', 10) || 1, available)
+    const playerBefore = totalOf(bot.inventory.items(), type)
+    const chestBefore = totalOf(win.containerItems(), type)
+    if (deposit) await win.deposit(type, null, count)
+    else await win.withdraw(type, null, count)
+    closeWindowIfCurrent(bot, win); win = null
+    await new Promise(r => setTimeout(r, 200)) // 等关窗后背包同步，别读乐观状态
+    const playerAfter = totalOf(bot.inventory.items(), type)
+    let chestAfter = null
+    if (!toolCancelled(bot, gen)) { // 已被喊停/打断就别再开箱，背包侧数字照报
+      try {
+        const win2 = await bot.openContainer(bot.blockAt(found.position))
+        try { chestAfter = totalOf(win2.containerItems(), type) } finally { closeWindowIfCurrent(bot, win2) }
+      } catch {}
     }
-    const inChest = win.containerItems().find(i => i.name === a.item || i.name.includes(a.item))
-    if (!inChest) throw new Error('箱子里没有 ' + a.item)
-    const count = Math.min(parseInt(a.count || '1', 10) || 1, inChest.count)
-    await win.withdraw(inChest.type, null, count)
-    return '已取出 ' + inChest.name + ' x' + count
-  } finally { try { win.close() } catch {} }
+    const v = chestTxVerdict(deposit, count, playerBefore, playerAfter, chestBefore, chestAfter)
+    const verb = deposit ? '存入' : '取出'
+    if (!v.ok) throw new Error(verb + '未完全成功：想' + verb + ' ' + name + ' x' + count + '，背包实际' + (deposit ? '减少' : '增加') + ' ' + v.moved + (v.chestMoved == null ? '（箱内未复验）' : '，箱内实际' + (deposit ? '增加' : '减少') + ' ' + v.chestMoved) + '。先感知核对现状，只补差额，不要整批重做')
+    return '已' + verb + ' ' + name + ' x' + v.moved + '（双边验收通过' + (chestAfter == null ? '，箱内侧重开失败未验、按背包侧确认' : '') + '）'
+  } finally { if (win) closeWindowIfCurrent(bot, win) }
 }
 
 // ---- Agent 循环 ----
