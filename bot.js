@@ -249,7 +249,15 @@ let history = savedHistory.filter(h => !/调用工具|<tool_call>|DSML|invoke na
 let summary = savedSummary
 // 有界执行（吸收 Cairn/Clotho 的 watchdog 思路）：AI 请求和工具调用都不许无限挂起，
 // 超时就报错回喂模型换方法，长任务不会卡死在一步上。
-async function aiChat(model, messages, maxTokens) {
+// 动态采样温度（吸收 Gw3nhael51/ollaCraft src/agent/recovery.js getSuggestedTemperature）：
+// 正常低温度保 !命令 格式稳定；连败/停滞/往返时逐步升温，逼模型跳出重复同一动作的
+// 采样惯性换思路（光靠提示词警告它常无视）；格式刚出错时反而压到最低先把格式出对。
+function suggestedTemperature(pressure, formatRetries) {
+  if (formatRetries > 0) return 0.2
+  const p = Math.max(0, Math.min(4, pressure || 0))
+  return Math.round((0.3 + p * 0.15) * 100) / 100 // 0.3 -> 0.9
+}
+async function aiChat(model, messages, maxTokens, temperature) {
   let lastErr
   for (let attempt = 0; attempt < 3; attempt++) {
     if (attempt) await new Promise(r => setTimeout(r, attempt * 3000)) // 退避 3s/6s
@@ -259,7 +267,7 @@ async function aiChat(model, messages, maxTokens) {
       const res = await fetch(cfg.aiBase + '/chat/completions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + cfg.aiKey },
-        body: JSON.stringify({ model, messages, max_tokens: maxTokens || 400 }),
+        body: JSON.stringify({ model, messages, max_tokens: maxTokens || 400, ...(Number.isFinite(temperature) ? { temperature } : {}) }),
         signal: ctrl.signal
       })
       const data = await res.json().catch(() => null)
@@ -1284,6 +1292,7 @@ async function agentLoop(bot, from, text) {
     let errSig = '', errSigStreak = 0 // 同工具同错误签名连败（换参数也算，见 errorSignature）
     const recentExec = [] // 最近执行签名+是否有物品收益，供往返循环检测
     const invTotal = () => { try { return bot.inventory.items().reduce((s, i) => s + i.count, 0) } catch { return 0 } }
+    let loopPressure = 0 // 连败/停滞压力，喂 suggestedTemperature 动态升温
     const stallSeen = new Map() // 停滞指纹计数（吸收 MemorySmith Replan Governor）：动作+世界状态都没变=原地打转
     const stateFp = () => { try { const p = bot.entity.position; const inv = bot.inventory.items().map(i => i.name + ':' + i.count).sort().join(','); return [p.x.toFixed(0), p.y.toFixed(0), p.z.toFixed(0), Math.round(bot.health || 0), Math.round(bot.food || 0), inv].join('|') } catch { return '' } }
     if (taskLike && !text.startsWith('[续跑]')) saveCheckpoint('任务开始')
@@ -1307,7 +1316,7 @@ async function agentLoop(bot, from, text) {
       ]
       setStatus('思考中（第' + (step + 1) + '步）')
       const snapBefore = snapshotState(bot) // 过期计划守卫：思考前快照
-      const raw = await aiChat(cfg.aiModel, messages, 400)
+      const raw = await aiChat(cfg.aiModel, messages, 400, suggestedTemperature(loopPressure, formatRetries))
       if (token !== taskToken) { log('[AI] 任务已被中断/断线，旧循环退出'); return } // 防僵尸循环误清检查点或在死连接上发言
       const out = parseModelOutput(raw)
       if (out.formatError) { // 串格式/空输出：原文不外发，喂回让它重出
@@ -1427,6 +1436,8 @@ async function agentLoop(bot, from, text) {
       const stallCount = eventInterrupted ? 0 : (stallSeen.get(stallKey) || 0) + 1
       if (!eventInterrupted) stallSeen.set(stallKey, stallCount)
       if (stallSeen.size > 200) stallSeen.clear()
+      // 压力取各守卫最严重者（真成功且状态有变化时自然降回低温）；下一步思考据此升温换思路
+      loopPressure = eventInterrupted ? loopPressure : Math.max(failStreak, coarseFail - 1, errSigStreak, stallCount - 1, ppCycles >= 2 ? 3 : 0)
       toolStartedAt = 0
       if (taskLike) saveCheckpoint(out.tool + ': ' + result + (eventInterrupted ? '（被世界事件打断，可能未完成，续跑先核实）' : ''))
       if (token !== taskToken) { log('[AI] 任务已被中断/断线，进度已存检查点，旧循环退出'); return }
