@@ -821,6 +821,24 @@ function recentUnreachable(pos, botPos, now = Date.now()) {
 function clearUnreachableNear(pos) {
   for (const [k, e] of unreachablePlaces) if (Math.hypot(pos.x - e.tx, pos.y - e.ty, pos.z - e.tz) < 6) unreachablePlaces.delete(k)
 }
+// 寻路卡住频率守卫（吸收 JesseRWeigel/minecraft-agent-swarm src/bot/
+// stall-rescue.ts 的 rate-not-run：卡住按窗口内频率判定，不按连续次数——
+// 陷在坑里的 bot 在两次失败寻路之间照样能吃东西/聊天/查状态，任何一次
+// 间插成功都会把「连续计数」清零，脱困永远触发不了；实测其救援只覆盖
+// 3% 的卡住）。适配：5 分钟内寻路最终失败 ≥5 次（成功不重置计数），
+// 判定为被困而非单个目标不可达，在报错里强制模型先脱困（跳跃/挖开身边
+// 方块/换方向走出 16 格）再接近，禁止继续朝原目标反复寻路烧步数；
+// 触发后清零窗口，避免之后每次失败都重复触发。悬崖刹停不算卡住
+// （那是主动防摔，不是被困）。
+const NAV_STALL_WINDOW_MS = 5 * 60000, NAV_STALL_THRESHOLD = 5
+let navStallTimes = []
+function pruneNavStalls(times, now) { return times.filter(t => now - t <= NAV_STALL_WINDOW_MS) }
+function recordNavStall(now = Date.now()) { // 返回窗口内次数；达阈值返回 -次数 并清零
+  navStallTimes = pruneNavStalls(navStallTimes, now)
+  navStallTimes.push(now)
+  if (navStallTimes.length >= NAV_STALL_THRESHOLD) { const n = navStallTimes.length; navStallTimes = []; return -n }
+  return navStallTimes.length
+}
 // 堆内存压力守卫（吸收 cxk1923455/minecraft-ai-companion src/pathfinder-budget.mjs
 // 的 heapRatio 保护）：Termux 手机内存小，复杂地形 A* 前沿无限扩展会把进程
 // OOM 杀掉，长任务连检查点都来不及存。旧逻辑只限 thinkTimeout 时间、不看堆：
@@ -943,9 +961,13 @@ async function gotoNear(bot, pos, range) {
       if (/^LAG:/.test(e.message || '')) throw new Error('寻路期间事件循环卡顿 ' + e.message.slice(4) + 's 已中止寻路（防 keep-alive 超时被踢丢任务，目标本身未必不可达）；先 goto 一个 16 格内的近处中转点分段走，不要直接寻路去远目标')
       if (!/^(STUCK|EDGE):/.test(e.message || '')) throw e
       const edge = e.message.startsWith('EDGE:')
-      if (attempt) { rememberUnreachable(pos, bot.entity?.position, edge ? '前方悬崖刹停' : '重规划后仍卡住'); throw new Error(edge
+      if (attempt) { rememberUnreachable(pos, bot.entity?.position, edge ? '前方悬崖刹停' : '重规划后仍卡住')
+        const stalls = edge ? 0 : recordNavStall() // 频率守卫：5分钟内卡住≥5次=被困，先脱困
+        if (stalls < 0) log('[寻路] 5分钟内卡住 ' + (-stalls) + ' 次，判定被困，要求先脱困')
+        throw new Error(edge
         ? '前方是悬崖（落差约 ' + e.message.slice(5) + ' 格）已刹停防摔，换条路线绕过去或换个目标，不要朝这个方向硬走'
-        : '寻路无进展已放弃：重规划后仍卡住（还差约 ' + e.message.slice(6) + ' 格），目标可能不可达或被堵；换个目标、走近一点再试，或先感知周围找路') }
+        : '寻路无进展已放弃：重规划后仍卡住（还差约 ' + e.message.slice(6) + ' 格），目标可能不可达或被堵；换个目标、走近一点再试，或先感知周围找路'
+          + (stalls < 0 ? '。注意：你已在5分钟内寻路卡住 ' + (-stalls) + ' 次，这不是单个目标的问题，你多半被困在坑/墙角里了：立刻先脱困——感知周围，跳跃上台阶、挖开挡路的身边方块、或朝开阔方向走出16格外，脱困成功前禁止再朝任何远目标寻路' : '')) }
       bot._edgeStop = null
       log(edge ? '[寻路] 悬崖刹停，自动绕行重规划一次' : '[寻路] 卡住，自动重新寻路一次')
     } finally { clearInterval(timer) }
