@@ -517,6 +517,42 @@ function trackDamageCause(bot) {
     bot._lastDamage = { type: bot._damageTypes[p.sourceTypeId] || null, by: src ? (src.username || src.name || '') : '', at: Date.now() }
   })
 }
+// 坐标 NaN 守卫（吸收 Syrthax/Embark-Ai mc-server/bot/positionGuard.js +
+// entityLiveness.js）：击退/速度包异常会把 bot.entity.position 积分成 NaN，
+// 服务器端位置正常但客户端坐标全坏——寻路、距离判断、状态指纹全变 NaN，
+// 长任务原地冻结到工具超时还计连败。现在每 physicsTick 缓存最后有效坐标，
+// 发现非有限分量就地用缓存修复、坏速度清零，下一服务器位置包自然纠偏；
+// 连续 100 tick（约 5 秒）都在修复说明深层 desync，主动断开走既有退避
+// 重连+检查点续跑，不躺着烧连败。没缓存（刚进服）不乱修，交给重连看门狗。
+function repairNaNPosition(pos, vel, cache) { // 纯函数：就地修复，返回是否动过
+  if (!pos) return false
+  let touched = false
+  for (const k of ['x', 'y', 'z']) {
+    if (!Number.isFinite(pos[k]) && cache && Number.isFinite(cache[k])) { pos[k] = cache[k]; touched = true }
+  }
+  if (vel) for (const k of ['x', 'y', 'z']) if (!Number.isFinite(vel[k])) { vel[k] = 0; touched = true }
+  return touched
+}
+function installPositionGuard(bot) {
+  let cache = null, consecutiveBad = 0, gaveUp = false
+  bot.on('physicsTick', () => {
+    const e = bot.entity
+    if (!e || !e.position || bot.health == null) return // 未进世界不缓存假坐标
+    const p = e.position, v = e.velocity
+    const bad = !Number.isFinite(p.x) || !Number.isFinite(p.y) || !Number.isFinite(p.z) ||
+      (v && (!Number.isFinite(v.x) || !Number.isFinite(v.y) || !Number.isFinite(v.z)))
+    if (!bad) { cache = { x: p.x, y: p.y, z: p.z }; consecutiveBad = 0; gaveUp = false; return }
+    consecutiveBad++
+    if (repairNaNPosition(p, v, cache) && (consecutiveBad === 1 || consecutiveBad % 20 === 0)) {
+      log('[自主] 坐标被击退/速度包污染成 NaN，已用最后有效坐标修复（连续第 ' + consecutiveBad + ' tick）')
+    }
+    if (consecutiveBad > 100 && !gaveUp) { // 约 5 秒修不好=深层 desync，重连比冻结强
+      gaveUp = true
+      log('[自主] 坐标持续 NaN 修不好，主动断开重连（任务检查点保留）')
+      try { bot.end() } catch {}
+    }
+  })
+}
 function startRespawnWatchdog(bot) {
   const gen = bot._respawnGen = (bot._respawnGen || 0) + 1
   bot._dead = true
@@ -1820,6 +1856,7 @@ function start() {
   bot.loadPlugin(pathfinder)
   trackOwnAir(bot) // 插件监听之后修正氧气，防附近生物的 air_supply 覆盖自己的
   trackDamageCause(bot) // 记录伤害来源，掉血/死亡事件带原因给模型
+  installPositionGuard(bot) // 坐标 NaN 就地修复，防击退污染后长任务冻结
   const connectAt = Date.now()
   bot._spawnTimer = setTimeout(() => {
     if (spawnTimeoutDue(connectAt, Date.now(), !!bot.entity, bot === currentBot)) {
