@@ -354,8 +354,8 @@ function cancelToolSideEffects(bot) { // 取消的统一收尾：停寻路/控�
   try { bot.pathfinder.setGoal(null); bot.clearControlStates(); bot.stopDigging() } catch {}
   closeCurrentWindow(bot)
 }
-async function runToolWithWatchdog(bot, name, fn, args) {
-  const ms = toolTimeoutMs(name, args)
+async function runToolWithWatchdog(bot, name, fn, args, msOverride) {
+  const ms = msOverride || toolTimeoutMs(name, args)
   if (bot._currentTool) cancelToolSideEffects(bot) // 上一工具僵尸未退（超时/打断后）：新工具先收尾再开始，防抢 pathfinder/窗口
   else closeCurrentWindow(bot) // 无工具在跑却有窗口开着 = 上一步残留/服务器菜单，先关再点背包
   const gen = ++toolGen
@@ -375,6 +375,19 @@ async function runToolWithWatchdog(bot, name, fn, args) {
       }, ms) })
     ])
   } finally { clearTimeout(timer); if (bot._currentToolGen === gen) { bot._currentTool = ''; bot._currentToolGen = 0 } }
+}
+// 反射单飞互斥（吸收 mentifaber29/voxelborne src/body/context.ts 的 hand Mutex：
+// 吃/挖/放共用一只手，等待要有上限、嵌套等待不能死等）：旧自主定时器每 5 秒
+// 一 tick 且不防重入，长 flee/collect 没跑完下一 tick 又叠一个 eat/attack，
+// 互相换手持物、抢 pathfinder；生存反射也绕过 watchdog 无超时。现在反射/
+// 自主动作走同一把单飞锁：主工具在跑或已有反射在跑就直接跳过本 tick（不排队
+// 积压），且统一走 watchdog 限时 30 秒，僵尸反射不会无限占手。
+function reflexBusy(bot) { return !!(bot && (bot._reflexBusy || bot._currentTool)) } // 纯函数
+async function runReflexTool(bot, name, fn) {
+  if (reflexBusy(bot)) return ''
+  bot._reflexBusy = name
+  try { return await runToolWithWatchdog(bot, name, fn, {}, 30000) }
+  finally { if (bot._reflexBusy === name) bot._reflexBusy = '' }
 }
 // 残血紧急守卫（吸收 celestislab/Clotho src/reflex/safety-guard.ts +
 // body/minecraft-body.ts：health 事件独立于规划器监听，残血立刻
@@ -1267,9 +1280,9 @@ async function survivalReflex(bot) {
   try {
     if (!bot.entity) return ''
     const creeper = Object.values(bot.entities).find(e => e && e.name === 'creeper' && e.position && e.position.distanceTo(bot.entity.position) <= 6)
-    if (creeper) { log('[自主] 苦力怕贴近，退开不近战'); await tools.flee(bot).catch(() => {}); return '苦力怕贴近已退开，' }
+    if (creeper) { log('[自主] 苦力怕贴近，退开不近战'); const fr = await runReflexTool(bot, 'flee', () => tools.flee(bot)).catch(() => ''); return fr ? '苦力怕贴近已退开，' : '' }
     if ((bot.health <= 6 && bot.food < 18) || bot.food <= 6) {
-      const r = await tools.eat(bot).catch(() => '')
+      const r = await runReflexTool(bot, 'eat', () => tools.eat(bot)).catch(() => '')
       if (r) { log('[自主] 低血/低饥饿先吃: ' + r); return r + '，' }
     }
   } catch {}
@@ -1871,10 +1884,10 @@ function start() {
         // Mindcraft modes 吸收：防溺水/熔岩逃生/自卫反击
         if (bot.oxygenLevel !== undefined && bot.oxygenLevel < 10) { bot.setControlState('jump', true); setTimeout(() => bot.setControlState('jump', false), 800) }
         const inLava = bot.blockAt(bot.entity.position)?.name === 'lava'
-        if (inLava && !agentRunning) { log('[自主] 在熔岩里，逃生'); await tools.move_away(bot, { distance: 12 }).catch(() => {}) }
+        if (inLava && !agentRunning) { log('[自主] 在熔岩里，逃生'); await runReflexTool(bot, 'move_away', () => tools.move_away(bot, { distance: 12 })).catch(() => {}) }
         const attacker = nearestHostile(bot, 4)
-        if (attacker && attacker.name === 'creeper' && !agentRunning) await tools.flee(bot).catch(() => {}) // 苦力怕不近战
-        else if (attacker && bot.health < 16 && !agentRunning) await tools.attack_nearest(bot).catch(() => {})
+        if (attacker && attacker.name === 'creeper' && !agentRunning) await runReflexTool(bot, 'flee', () => tools.flee(bot)).catch(() => {}) // 苦力怕不近战
+        else if (attacker && bot.health < 16 && !agentRunning) await runReflexTool(bot, 'attack_nearest', () => tools.attack_nearest(bot)).catch(() => {})
         // unstuck：寻路中位置长时间不变则跳跃脱困
         if (agentRunning && bot.pathfinder?.goal) {
           const pos = bot.entity.position
@@ -1885,14 +1898,14 @@ function start() {
         // torch_placing：天黑且附近暗自动插火把
         if (!agentRunning && tick % 6 === 0) {
           const light = bot.blockAt(bot.entity.position)?.light ?? 15
-          if (light < 7 && bot.inventory.items().some(i=>i.name==='torch')) await tools.place_torch(bot).then(r=>log('[自主] '+r)).catch(()=>{})
+          if (light < 7 && bot.inventory.items().some(i=>i.name==='torch')) await runReflexTool(bot, 'place_torch', () => tools.place_torch(bot)).then(r=>{ if (r) log('[自主] '+r) }).catch(()=>{})
         }
-        if (bot.food < 14 && !agentRunning) await tools.eat(bot).then(r => log('[自主] ' + r)).catch(() => {})
+        if (bot.food < 14 && !agentRunning) await runReflexTool(bot, 'eat', () => tools.eat(bot)).then(r => { if (r) log('[自主] ' + r) }).catch(() => {})
         const h = nearestHostile(bot, 6)
-        if (h && bot.health < 10 && !agentRunning) { log('[自主] 血量低且 ' + h.name + ' 贴近，逃跑'); await tools.flee(bot).catch(() => {}) }
+        if (h && bot.health < 10 && !agentRunning) { log('[自主] 血量低且 ' + h.name + ' 贴近，逃跑'); await runReflexTool(bot, 'flee', () => tools.flee(bot)).catch(() => {}) }
         if (tick % 4 === 0 && !agentRunning) { // 每20秒
           const drop = Object.values(bot.entities).find(e => e && e.name === 'item' && e.position && e.position.distanceTo(bot.entity.position) <= 8)
-          if (drop) await tools.collect_items(bot).then(r => log('[自主] ' + r)).catch(() => {})
+          if (drop) await runReflexTool(bot, 'collect_items', () => tools.collect_items(bot)).then(r => { if (r) log('[自主] ' + r) }).catch(() => {})
         }
       } catch {}
     }, 5000)
