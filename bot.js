@@ -227,15 +227,15 @@ function loadMemoryFile(p) { // 主文件坏了回退 .bak；都坏返回 null
   }
   return null
 }
-let longFacts = [], savedSummary = '', savedHistory = [], taskCheckpoint = null
+let longFacts = [], savedSummary = '', savedHistory = [], taskCheckpoint = null, taskJournal = []
 {
   const loaded = loadMemoryFile(memPath)
   if (loaded) {
     if (loaded.fromBak) log('[记忆] memory.json 已损坏，已从 memory.json.bak 恢复记忆与任务检查点')
-    longFacts = loaded.m.facts || []; savedSummary = loaded.m.summary || ''; savedHistory = loaded.m.history || []; taskCheckpoint = loaded.m.checkpoint || null
+    longFacts = loaded.m.facts || []; savedSummary = loaded.m.summary || ''; savedHistory = loaded.m.history || []; taskCheckpoint = loaded.m.checkpoint || null; taskJournal = Array.isArray(loaded.m.journal) ? loaded.m.journal.slice(-30) : []
   }
 }
-function saveFacts() { try { atomicWriteJson(memPath, { facts: longFacts, summary: typeof summary !== 'undefined' ? summary : savedSummary, history: (typeof history !== 'undefined' ? history : savedHistory).slice(-30), checkpoint: taskCheckpoint }) } catch (e) { log('记忆保存失败:', e.message) } }
+function saveFacts() { try { atomicWriteJson(memPath, { facts: longFacts, summary: typeof summary !== 'undefined' ? summary : savedSummary, history: (typeof history !== 'undefined' ? history : savedHistory).slice(-30), checkpoint: taskCheckpoint, journal: taskJournal.slice(-30) }) } catch (e) { log('记忆保存失败:', e.message) } }
 // 任务检查点（吸收 CaYa TaskQueue 被打断后重新入队 + ADAM checkpoint）：长任务每步落盘，
 // 断线/重启后凭检查点自动续跑，不再一断线就把任务丢了。完成/喊停/卡死停下时清除。
 let taskGoal = null // 当前任务的可验收目标（见 parseGoal），随检查点落盘，续跑不丢基准
@@ -246,6 +246,31 @@ function saveCheckpoint(last) {
   saveFacts()
 }
 function clearCheckpoint() { taskGoal = null; if (taskCheckpoint) { taskCheckpoint = null; saveFacts() } }
+// 任务日志（吸收 torstenalbrecht/minecraft-llm-agent src/agent.js+store.js 的
+// journal：每个任务结束记一条「任务 -> ok/不ok: 摘要」永久落盘，下个任务
+// 开头喂回最近几条）。适配：本 bot 的 history 只留最近 30 条且会被压缩成
+// 摘要，长任务卡死停下后检查点即清、失败原因随历史滚出上下文，主人重发
+// 同一任务时模型对上次怎么死的毫无印象、原样重蹈同一死路。现每个任务
+// 终点（完成/卡住/格式与参数停下/出错/主人喊停）记一条进 memory.json，
+// systemPrompt 带最近 5 条，失败过的先换方法。自动续跑的中间回复不记。
+function makeJournalEntry(task, outcome, summary) { // 纯函数
+  const t = String(task || '').replace(/^\[续跑\]\s*/, '').split('\n')[0].slice(0, 60)
+  if (!t) return ''
+  return t + ' -> ' + outcome + '：' + String(summary || '').replace(/\s+/g, ' ').slice(0, 120)
+}
+function pushJournal(list, entry, cap = 30) { // 纯函数：连续相同条目不重复记
+  if (!entry) return list
+  if (list.length && list[list.length - 1] === entry) return list
+  const next = list.concat(entry)
+  return next.length > cap ? next.slice(-cap) : next
+}
+function recentJournalText(list, n = 5) { return list.slice(-n).join('\n- ') } // 纯函数
+function recordJournal(outcome, summary) {
+  const entry = makeJournalEntry(currentTask, outcome, summary)
+  if (!entry) return
+  taskJournal = pushJournal(taskJournal, entry)
+  saveFacts()
+}
 // 完成验收（吸收 mc_aiplayer 的 typed postcondition）：任务结束≠任务成功。
 // 能量化的收集/合成任务（砍20个原木、挖10个铁矿…）在开始时记背包基准，
 // 模型宣称完成时按背包实际增量验收，不够就回喂真实进度续做，最多重规划 3 次。
@@ -1356,7 +1381,8 @@ function systemPrompt() {
     '\n命令: !goto(x,y,z) !come() !follow() !stop_follow() !mine(block,count) !collect_items() !craft(item,count) !equip(item) !eat() !attack_nearest() !flee() !place_block(block,x,y,z) !interact_block(block) !sleep() !open_chest_deposit(item,count) !open_chest_withdraw(item,count) !give_item(player,item,count) !tpa() !server_command(cmd) !use_item() !read_book(item) !remember(fact) !forget(keyword) !smelt(item,count) !discard(item,count) !view_chest() !wait(seconds) !move_away(distance) !dig_down(depth) !go_surface() !place_torch() !status()。block/item 用英文id如 oak_log。' +
     '\n服务器指令表: /tpa <玩家>请求传送 /tpaccept接受 /home回家 /sethome设家 /spawn出生点 /rtp随机传送 /pure纯净模式 /purelist add <玩家> /msg <玩家> <话>。' +
     (longFacts.length ? '\n长期记忆: ' + longFacts.join('；') : '') +
-    (summary ? '\n对话摘要: ' + summary : '')
+    (summary ? '\n对话摘要: ' + summary : '') +
+    (taskJournal.length ? '\n最近任务记录（新任务先看：失败/卡住过的不要原样重蹈，先换方法或补前置）：\n- ' + recentJournalText(taskJournal) : '')
 }
 
 // ---- 模型输出解析：JSON 优先，兼容 XML invoke 串格式，命令残片不外发 ----
@@ -1717,7 +1743,7 @@ async function agentLoop(bot, from, text) {
         history.push({ role: 'assistant', content: reply })
         log(C.blue + '[回复] ' + reply + C.reset)
         sayChat(bot, reply)
-        currentTask = ''; clearCheckpoint()
+        if (taskLike) recordJournal('未完成', reply); currentTask = ''; clearCheckpoint()
         return
       }
       if (out.thought) log(C.magenta + '[AI] ' + out.thought + C.reset)
@@ -1757,7 +1783,7 @@ async function agentLoop(bot, from, text) {
           selfResumeCount++
           log('[自主] 任务未确认完成，自动续跑第' + selfResumeCount + '次')
           setTimeout(() => { if (!agentRunning) agentLoop(bot, from, '[续跑] 继续完成刚才的任务：' + currentTask) }, 1500)
-        } else { currentTask = ''; clearCheckpoint() }
+        } else { if (taskLike) recordJournal(/失败|卡住|没找到|找不到|做不到/.test(reply) ? '未完成' : '完成', reply); currentTask = ''; clearCheckpoint() }
         return
       }
       const tool = tools[out.tool]
@@ -1774,7 +1800,7 @@ async function agentLoop(bot, from, text) {
         history.push({ role: 'assistant', content: reply })
         log(C.blue + '[回复] ' + reply + C.reset)
         sayChat(bot, reply)
-        currentTask = ''; clearCheckpoint()
+        if (taskLike) recordJournal('未完成', reply); currentTask = ''; clearCheckpoint()
         return
       }
       argRetries = 0
@@ -1844,7 +1870,7 @@ async function agentLoop(bot, from, text) {
         history.push({ role: 'assistant', content: reply })
         log(C.blue + '[回复] ' + reply + C.reset)
         sayChat(bot, reply)
-        currentTask = ''; clearCheckpoint()
+        recordJournal('卡住停下', reply); currentTask = ''; clearCheckpoint()
         return
       }
       if (ppCycles >= 3) { // 警告后仍 A-B-A-B 零收益往返：停下汇报，不无限烧 API
@@ -1852,7 +1878,7 @@ async function agentLoop(bot, from, text) {
         history.push({ role: 'assistant', content: reply })
         log(C.blue + '[回复] ' + reply + C.reset)
         sayChat(bot, reply)
-        currentTask = ''; clearCheckpoint()
+        recordJournal('卡住停下', reply); currentTask = ''; clearCheckpoint()
         return
       }
       if (cyc.reps >= 3) { // 警告后仍重复同一组 3~4 步动作且零进展：停下汇报，不无限烧 API
@@ -1860,7 +1886,7 @@ async function agentLoop(bot, from, text) {
         history.push({ role: 'assistant', content: reply })
         log(C.blue + '[回复] ' + reply + C.reset)
         sayChat(bot, reply)
-        currentTask = ''; clearCheckpoint()
+        recordJournal('卡住停下', reply); currentTask = ''; clearCheckpoint()
         return
       }
       if (stallCount >= 5) { // 警告后仍原地打转：主动停下汇报，不无限烧 API（ollaCraft 步数上限思路）
@@ -1868,7 +1894,7 @@ async function agentLoop(bot, from, text) {
         history.push({ role: 'assistant', content: reply })
         log(C.blue + '[回复] ' + reply + C.reset)
         sayChat(bot, reply)
-        currentTask = ''; clearCheckpoint()
+        recordJournal('卡住停下', reply); currentTask = ''; clearCheckpoint()
         return
       }
       if (errSigStreak >= 3) { // 同工具同错误连败 3 次（换参数也没用）：停下汇报，不无限重规划烧 API
@@ -1876,7 +1902,7 @@ async function agentLoop(bot, from, text) {
         history.push({ role: 'assistant', content: reply })
         log(C.blue + '[回复] ' + reply + C.reset)
         sayChat(bot, reply)
-        currentTask = ''; clearCheckpoint()
+        recordJournal('卡住停下', reply); currentTask = ''; clearCheckpoint()
         return
       }
       history.push({ role: 'user', content: '[工具结果] ' + result + (eventInterrupted ? '（执行期间发生世界事件打断：此结果可能未真正完成、状态已变，不要直接当成功，先按下一条事件和最新感知核实再继续；这不算工具本身失败）' : '') + (lastToolFailed ? recoveryHint(out.tool, out.args, result, Math.max(failStreak, coarseFail)) : '') + (unverifiedNote ? '\n[系统未验证] ' + unverifiedNote + (unverifiedStreak >= 2 ? '。同一获取动作已连着 ' + unverifiedStreak + ' 次没真拿到东西，严禁再用同一招：换位置/换目标/先腾背包或补前置，做不到就汇报卡点。' : '。') : '') + (errSigStreak === 2 ? '\n[系统] 同一工具已两次报同一个错误，换坐标/换参数没用：先补前置条件（缺工具就先合成、不可达就换区域）或换完全不同的工具，再失败一次我会停下汇报。' : '') + (failStreak >= 3 ? '\n[系统] 同一操作已连败 ' + failStreak + ' 次，禁止原样重试：换工具/换参数/先感知确认，做不到就汇报卡点。' : '') + (coarseFail >= 4 && failStreak < 3 ? '\n[系统] 同类动作 ' + out.tool + ' 已连败 ' + coarseFail + ' 次，不要只微调坐标/参数继续试：换工具、换区域或先感知确认，做不到就汇报卡点。' : '') + (ppCycles === 2 ? '\n[系统] 你正在两个动作之间来回往返（A-B-A-B）且背包零收益，属于往返死循环：严禁继续这两个动作，立刻换全新方向/目标或完全不同的工具打破循环。' : '') + (cyc.reps === 2 ? '\n[系统] 你正在重复同一组 ' + cyc.len + ' 步动作（已 ' + cyc.reps + ' 轮）且背包毫无进展，属于多步死循环：严禁再按这个顺序做，立刻换全新目标/区域或完全不同的工具打破循环，再重复一轮我会停下汇报。' : '') + (stallCount >= 3 ? '\n[系统] 你已在世界状态不变的情况下重复同一动作 ' + stallCount + ' 次，属于原地打转：立刻换工具/换目标/先感知，做不到就汇报卡点，不要再重复。' : '') + (pollingVerdict(pollStreak) === 'warn' ? '\n[系统] 你已连续 ' + pollStreak + ' 步只等待/查状态：等的东西好了就立刻做下一步真动作，还没好就说明在等什么；再轮询下去我会停下汇报。' : '') })
@@ -1901,6 +1927,7 @@ async function agentLoop(bot, from, text) {
           agentLoop(bot, from, '[续跑] AI 接口恢复后继续未完成任务：' + resumeTask + '。先感知确认现状，已完成的部分不要重复。')
       }, delay)
     } else {
+      if (taskLike && token === taskToken) recordJournal('出错停下', translateError(e))
       log(C.blue + '[回复] 我这边出了点问题：' + translateError(e) + C.reset)
       sayChat(bot, '我这边出了点问题：' + translateError(e))
     }
@@ -1915,7 +1942,7 @@ function stopAll(bot) {
   markZombieTool(bot)
   bot._toolGen = ++toolGen // 作废当前工具世代：挖矿/捡拾/寻路循环下一轮自退，不再喊停后还继续干
   msgQueue.length = 0
-  currentTask = ''; selfResumeCount = 99; clearCheckpoint() // 动作管理器：主人喊停，取消续跑并清检查点
+  recordJournal('主人喊停', '主人中途喊停，未做完'); currentTask = ''; selfResumeCount = 99; clearCheckpoint() // 动作管理器：主人喊停，取消续跑并清检查点
   agentRunning = false
   queueGen++ // 作废旧队列世代（吸收 moss-live startTask 的 ctl 身份守卫：旧任务 finally 只清自己）
   queueRunning = false // 停止后队列解锁，新消息不再误判排队
