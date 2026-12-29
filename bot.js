@@ -450,6 +450,31 @@ function respawnRetryDelay(tries) { return tries < 3 ? 3000 : 8000 } // 纯函�
 // 断开走退避重连（60s 给 Dialog 登录排队留足时间），end 只认当前连接且只处理一次。
 function spawnTimeoutDue(startedAt, now, spawned, isCurrent) { return isCurrent && !spawned && now - startedAt >= 60000 } // 纯函数
 function endEventStale(bot, cur) { return bot !== cur || !!bot._ended } // 纯函数
+// 自有氧气追踪（吸收 thereisnotime/golemkit src/adapters/minecraft-java/air.ts
+// trackOwnAir）：mineflayer 会把任何实体 metadata 里的 air_supply 写进
+// bot.oxygenLevel，附近生物下水/上岸就会覆盖假人自己的氧气——防溺水反射
+// 可能在真溺水时读到高氧气不触发、或读到低氧气乱跳，长任务水下直接淹死。
+// 现在只认自己 entityId 的包（air_supply 是 tick 数，/15 换算 0~20），每个
+// entity_metadata 包后把 bot.oxygenLevel 修正回自己的值；服务器满氧气时不发
+// 这个字段，所以没收到过/复活/死亡后按满格 20 算，不拿旧值误判。
+function ownAirFrom(packet, myId, airKey) { // 纯函数
+  if (myId == null || !packet || packet.entityId !== myId || !Array.isArray(packet.metadata)) return null
+  const m = packet.metadata.find(x => x && x.key === airKey)
+  return m && typeof m.value === 'number' ? Math.round(m.value / 15) : null
+}
+function trackOwnAir(bot) {
+  bot._ownAir = null
+  bot._client.on('entity_metadata', (packet) => {
+    const keys = bot.registry?.entitiesByName?.player?.metadataKeys
+    const i = keys ? keys.indexOf('air_supply') : -1
+    const mine = ownAirFrom(packet, bot.entity?.id, i >= 0 ? i : 1)
+    if (mine !== null) bot._ownAir = mine
+    bot.oxygenLevel = bot._ownAir ?? 20 // 覆盖 mineflayer 刚写入的别人氧气
+  })
+  const resetAir = () => { bot._ownAir = null; bot.oxygenLevel = 20 }
+  bot.on('respawn', resetAir)
+  bot.on('death', resetAir)
+}
 function startRespawnWatchdog(bot) {
   const gen = bot._respawnGen = (bot._respawnGen || 0) + 1
   bot._dead = true
@@ -1751,6 +1776,7 @@ function start() {
   const bot = mineflayer.createBot(opts)
   currentBot = bot
   bot.loadPlugin(pathfinder)
+  trackOwnAir(bot) // 插件监听之后修正氧气，防附近生物的 air_supply 覆盖自己的
   const connectAt = Date.now()
   bot._spawnTimer = setTimeout(() => {
     if (spawnTimeoutDue(connectAt, Date.now(), !!bot.entity, bot === currentBot)) {
