@@ -839,6 +839,44 @@ function heapTooHigh() {
     return after >= 0.8 ? after : 0
   } catch { return 0 }
 }
+// 事件循环卡顿守卫（吸收 cagataycali/strands-minecraft src/loopwatch.ts）：
+// MC keep-alive 由同一事件循环应答，Termux 上 A*/GC 把循环堵住几秒，
+// 服务器就按 disconnect.timeout 踢人，长任务死得不明不白。旧逻辑只看堆
+// 占用，看不见「堆没满但循环被堵死」。现在 500ms 定时器量自己迟到多少
+// （截止时间在排定时器时算，不在迟到回调里算，防把迟到定义没了）：
+// 迟到≥1s 只记日志（带堆占用，区分 GC 停顿还是纯计算堵），≥5s 判定
+// 连接危险——立刻存任务检查点（真被踢也能重连续跑），并给当前 bot 打
+// _lagStop 标记，gotoNear 的检测 tick 见到就中止本次寻路让出循环、
+// 回喂模型分段走。边沿触发：一次卡顿只报一次，出现准时采样才重新武装，
+// 防恢复期一串迟到采样刷屏。
+function classifyLag(lagMs, heapRatio) { // 纯函数：返回 ''|'notice'|'risk'
+  if (!Number.isFinite(lagMs) || lagMs < 1000) return ''
+  return lagMs >= 5000 ? 'risk' : 'notice'
+}
+let loopWatchStarted = false
+function startLoopWatch() {
+  if (loopWatchStarted) return
+  loopWatchStarted = true
+  let armed = true
+  const tick = (expected) => {
+    const lag = Date.now() - expected
+    const level = classifyLag(lag, 0)
+    if (!level) armed = true
+    else if (armed) {
+      armed = false
+      let heapPct = '?'
+      try { heapPct = Math.round(heapPressure(process.memoryUsage().heapUsed, require('v8').getHeapStatistics().heap_size_limit) * 100) } catch {}
+      log('[卡顿] 事件循环迟到 ' + (lag / 1000).toFixed(1) + 's（堆 ' + heapPct + '%' + (heapPct >= 85 ? '，多半是 GC 停顿' : '') + '）' + (level === 'risk' ? '，keep-alive 有被踢风险：已存检查点并中止当前寻路让出循环' : '，反射与 keep-alive 共用此循环'))
+      if (level === 'risk') {
+        if (currentBot) currentBot._lagStop = { at: Date.now(), lagMs: lag }
+        if (agentRunning && currentTask) saveCheckpoint('事件循环卡顿 ' + (lag / 1000).toFixed(1) + 's，防掉线已存进度')
+      }
+    }
+    arm()
+  }
+  const arm = () => { const expected = Date.now() + 500; setTimeout(() => tick(expected), 500).unref?.() }
+  arm()
+}
 async function gotoNear(bot, pos, range) {
   if (agentRunning) setStatus('寻路中')
   // 进展感知寻路（吸收 MC-CIV 的 thinkTimeout + 无进展放弃）：不可达/被堵目标
@@ -852,6 +890,7 @@ async function gotoNear(bot, pos, range) {
   const token = taskToken
   const gen = bot._toolGen
   bot._edgeStop = null
+  bot._lagStop = null // 本次寻路开始前的旧卡顿标记不算数，只认寻路期间新发生的
   const dist = () => bot.entity ? bot.entity.position.distanceTo(pos) : Infinity
   const remembered = dist() > r + 2 ? recentUnreachable(pos, bot.entity?.position) : null
   if (remembered) throw new Error('这个地点约10分钟内刚寻路失败过（' + remembered.reason + '），已记住不再重复走同一条死路；换个目标，或先走到16格外的另一个方向再接近，或等几分钟再试')
@@ -869,6 +908,12 @@ async function gotoNear(bot, pos, range) {
         if (bot._edgeStop && now - bot._edgeStop.at < 2000 && d > r + 1) { // 悬崖刹停：不等卡住计时，立刻回喂换路线
           clearInterval(timer)
           reject(new Error('EDGE:' + (Number.isFinite(bot._edgeStop.drop) ? bot._edgeStop.drop : '8+')))
+          return
+        }
+        if (bot._lagStop) { // 事件循环刚堵死过：中止寻路让出循环，防 keep-alive 超时被踢丢长任务
+          clearInterval(timer)
+          try { bot.pathfinder.setGoal(null); bot.clearControlStates() } catch {}
+          reject(new Error('LAG:' + (bot._lagStop.lagMs / 1000).toFixed(1)))
           return
         }
         if (heapTooHigh()) { // 寻路中堆爆涨：中止扩展，保进程
@@ -895,6 +940,7 @@ async function gotoNear(bot, pos, range) {
     } catch (e) {
       if (token !== taskToken || toolCancelled(bot, gen)) throw new Error('已取消（喊停/超时/世界事件），停止寻路') // 主人已喊停或工具已超时，不重试
       if (e.message === 'HEAP') throw new Error('寻路中手机内存压力过高已中止（防进程 OOM 崩溃丢任务）；先 goto 一个 16 格内的近处中转点分段走，或等一会儿再试')
+      if (/^LAG:/.test(e.message || '')) throw new Error('寻路期间事件循环卡顿 ' + e.message.slice(4) + 's 已中止寻路（防 keep-alive 超时被踢丢任务，目标本身未必不可达）；先 goto 一个 16 格内的近处中转点分段走，不要直接寻路去远目标')
       if (!/^(STUCK|EDGE):/.test(e.message || '')) throw e
       const edge = e.message.startsWith('EDGE:')
       if (attempt) { rememberUnreachable(pos, bot.entity?.position, edge ? '前方悬崖刹停' : '重规划后仍卡住'); throw new Error(edge
@@ -1931,6 +1977,7 @@ function aiCommand(bot, from, text) {
 }
 
 function start() {
+  startLoopWatch() // 只启动一次（内部防重），重连不叠加采样器
   log('正在进入世界…')
   if (process.env.DEBUG) log('连接 ' + cfg.host + ':' + cfg.port + ' 用户名=' + cfg.username + ' auth=' + cfg.auth)
   const opts = { host: cfg.host, port: cfg.port, username: cfg.username, auth: cfg.auth, version: cfg.version }
