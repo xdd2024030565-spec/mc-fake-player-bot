@@ -354,8 +354,23 @@ function cancelToolSideEffects(bot) { // 取消的统一收尾：停寻路/控�
   try { bot.pathfinder.setGoal(null); bot.clearControlStates(); bot.stopDigging() } catch {}
   closeCurrentWindow(bot)
 }
+// 僵尸工具隔离（吸收 Tomorins/MinecraftBot src/skills/runtime.ts 的资源锁：
+// 锁在技能真正结束的 finally 才释放、高优先级才可抢占）：旧 watchdog 超时
+// 后 finally 立刻清 _currentTool，下一步以为没人占手就开跑，可底层循环
+// 还没自退，两个工具抢 pathfinder/换手持物/点窗口，长任务莫名 derail。
+// 现在超时/打断/喊停把未结束的工具登记为僵尸，下一个普通工具先等它
+// 真正收尾（上限 3 秒防死等）；吃/逃是紧急优先级不等，直接抢占。
+function markZombieTool(bot) { if (bot && bot._toolWork && !bot._toolWork.settled) bot._zombieWork = bot._toolWork }
+async function waitZombieTool(bot, name) {
+  const z = bot && bot._zombieWork
+  if (!z || z.settled || name === 'eat' || name === 'flee') { if (z && z.settled) bot._zombieWork = null; return }
+  log('[系统] 等上一工具（' + z.name + '）收尾再执行 ' + name)
+  await Promise.race([z.promise.catch(() => {}), new Promise(r => setTimeout(r, 3000))])
+  if (bot._zombieWork === z && z.settled) bot._zombieWork = null
+}
 async function runToolWithWatchdog(bot, name, fn, args, msOverride) {
   const ms = msOverride || toolTimeoutMs(name, args)
+  await waitZombieTool(bot, name)
   if (bot._currentTool) cancelToolSideEffects(bot) // 上一工具僵尸未退（超时/打断后）：新工具先收尾再开始，防抢 pathfinder/窗口
   else closeCurrentWindow(bot) // 无工具在跑却有窗口开着 = 上一步残留/服务器菜单，先关再点背包
   const gen = ++toolGen
@@ -364,12 +379,15 @@ async function runToolWithWatchdog(bot, name, fn, args, msOverride) {
   bot._currentToolGen = gen
   let timer
   const work = Promise.resolve().then(fn)
-  work.catch(() => {}) // 超时后僵尸的迟到拒绝不算未处理异常（防 Termux 进程被打崩）
+  const rec = { gen, name, settled: false, promise: work }
+  bot._toolWork = rec
+  work.then(() => { rec.settled = true }, () => { rec.settled = true }) // 超时后僵尸的迟到拒绝不算未处理异常（防 Termux 进程被打崩）
   try {
     return await Promise.race([
       work,
       new Promise((_, reject) => { timer = setTimeout(() => {
         if (bot._toolGen === gen) bot._toolGen = ++toolGen // 作废世代，僵尸循环自退
+        markZombieTool(bot)
         cancelToolSideEffects(bot)
         reject(new Error(name + ' 执行超时(' + Math.round(ms / 1000) + 's)已强制中断，换个方法或先确认位置再重试'))
       }, ms) })
@@ -432,6 +450,7 @@ function teleportJump(trail, pos, now = Date.now()) { // 纯函数：与0.5~2秒
 function interruptForWorldEvent(bot, kind, text) {
   pushWorldEvent(kind, text)
   lastEventInterruptAt = Date.now()
+  markZombieTool(bot)
   bot._toolGen = ++toolGen // 只作废当前工具，任务与检查点保留，下一步重决策
   cancelToolSideEffects(bot)
   log('[自主] 世界事件打断当前工具：' + text)
@@ -1722,6 +1741,7 @@ async function agentLoop(bot, from, text) {
 }
 function stopAll(bot) {
   taskToken++
+  markZombieTool(bot)
   bot._toolGen = ++toolGen // 作废当前工具世代：挖矿/捡拾/寻路循环下一轮自退，不再喊停后还继续干
   msgQueue.length = 0
   currentTask = ''; selfResumeCount = 99; clearCheckpoint() // 动作管理器：主人喊停，取消续跑并清检查点
