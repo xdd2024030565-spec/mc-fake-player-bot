@@ -475,6 +475,35 @@ function trackOwnAir(bot) {
   bot.on('respawn', resetAir)
   bot.on('death', resetAir)
 }
+// 伤害来源追踪（吸收 yc-software/minecraft-agent-harness src/body/hurt-cause.js
+// installDamageTypes）：旧逻辑掉血/死亡事件只报血量数字，模型分不清是岩浆、
+// 摔落、饥饿还是被怪打，只能猜——猜错就原地吃东西被岩浆烧死、或对着饥饿
+// 掉血逃跑。现在监听 registry_data 的 damage_type 注册表 + damage_event 包，
+// 把最近一次伤害类型（及攻击者实体名）记下来，掉血打断和死亡事件都带上
+// 原因，模型一步就能选对吃/逃/上岸/反击。注册表没到/包缺失时返回空串，
+// 退回旧文案，不误报。
+const DAMAGE_LABELS = { lava: '岩浆', in_fire: '站在火里', on_fire: '着火燃烧', campfire: '营火', hot_floor: '岩浆块', drown: '溺水', in_wall: '窒息（卡进方块）', fall: '摔落', starve: '饥饿（饱食度空了）', cactus: '仙人掌', sweet_berry_bush: '浆果丛', freeze: '细雪冻伤', lightning_bolt: '雷击', out_of_world: '掉出世界', wither: '凋零效果', magic: '魔法/药水效果', indirect_magic: '魔法/药水效果', explosion: '爆炸', player_explosion: '爆炸', mob_attack: '生物攻击', player_attack: '玩家攻击', arrow: '箭', trident: '三叉戟', thrown: '投掷物', sonic_boom: '监守者音波', cramming: '实体挤压', fly_into_wall: '撞墙', stalagmite: '石笋', falling_block: '坠落方块', dragon_breath: '龙息', outside_border: '世界边界外', generic_kill: '被指令杀死' }
+function damageCauseLabel(type) { return type ? (DAMAGE_LABELS[type] || String(type).replace(/_/g, ' ')) : '' } // 纯函数
+function recentDamageText(rec, now = Date.now()) { // 纯函数：只认 3 秒内的伤害，旧的不误报
+  if (!rec || now - rec.at > 3000) return ''
+  const label = damageCauseLabel(rec.type)
+  if (!label && !rec.by) return ''
+  return '，伤害来源：' + (rec.by ? rec.by + '（' + label + '）' : label)
+}
+function trackDamageCause(bot) {
+  bot._damageTypes = []
+  bot._lastDamage = null
+  bot._client.on('registry_data', (p) => {
+    if (!p || String(p.id || '').replace('minecraft:', '') !== 'damage_type' || !Array.isArray(p.entries)) return
+    bot._damageTypes = p.entries.map(e => String((e && e.key) || '').replace('minecraft:', ''))
+  })
+  bot._client.on('damage_event', (p) => {
+    if (!p || !bot.entity || p.entityId !== bot.entity.id) return
+    const srcId = p.sourceCauseId > 0 ? p.sourceCauseId - 1 : (p.sourceDirectId > 0 ? p.sourceDirectId - 1 : null)
+    const src = srcId != null ? bot.entities[srcId] : null
+    bot._lastDamage = { type: bot._damageTypes[p.sourceTypeId] || null, by: src ? (src.username || src.name || '') : '', at: Date.now() }
+  })
+}
 function startRespawnWatchdog(bot) {
   const gen = bot._respawnGen = (bot._respawnGen || 0) + 1
   bot._dead = true
@@ -1777,6 +1806,7 @@ function start() {
   currentBot = bot
   bot.loadPlugin(pathfinder)
   trackOwnAir(bot) // 插件监听之后修正氧气，防附近生物的 air_supply 覆盖自己的
+  trackDamageCause(bot) // 记录伤害来源，掉血/死亡事件带原因给模型
   const connectAt = Date.now()
   bot._spawnTimer = setTimeout(() => {
     if (spawnTimeoutDue(connectAt, Date.now(), !!bot.entity, bot === currentBot)) {
@@ -1907,20 +1937,20 @@ function start() {
     const drop = prev - hp, now = Date.now()
     if ((drop >= 8 || (hp <= 6 && drop >= 4)) && now - lastHealthInterruptAt > 15000) {
       lastHealthInterruptAt = now
-      interruptForWorldEvent(bot, 'damage', '刚受到重创，血量 ' + Math.round(prev) + '→' + Math.round(hp) + '，先吃/逃/确认攻击者再继续')
+      interruptForWorldEvent(bot, 'damage', '刚受到重创，血量 ' + Math.round(prev) + '→' + Math.round(hp) + recentDamageText(bot._lastDamage, now) + '，先吃/逃/确认攻击者再继续')
       return
     }
     const emergency = emergencyHealthReason(prev, hp, bot._currentTool || '', toolStartedAt > 0, now, lastHealthInterruptAt)
     if (emergency) {
       lastHealthInterruptAt = now
-      interruptForWorldEvent(bot, 'damage', emergency)
+      interruptForWorldEvent(bot, 'damage', emergency + recentDamageText(bot._lastDamage, now))
     }
   })
   bot.on('death', () => {
     const p = bot.entity && bot.entity.position
     const where = p ? '约 ' + Math.round(p.x) + ',' + Math.round(p.y) + ',' + Math.round(p.z) : '未知位置'
     log('死亡（' + where + '），自动复活')
-    interruptForWorldEvent(bot, 'death', '我死了，死亡地点' + where + '，掉落物可能在那里；复活后先确认位置和背包，决定回去捡还是继续原任务')
+    interruptForWorldEvent(bot, 'death', '我死了，死亡地点' + where + recentDamageText(bot._lastDamage) + '，掉落物可能在那里；复活后先确认位置和背包，决定回去捡还是继续原任务')
     if (currentTask) saveCheckpoint('死亡于' + where + '，复活后继续')
     startRespawnWatchdog(bot)
   })
