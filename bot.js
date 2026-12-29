@@ -1677,12 +1677,56 @@ function unverifiedAcquire(tool, args, result, invBefore, invAfter, targetBefore
   return ''
 }
 
+// 任务级失败记忆（吸收 zoyluoblue/mc_aiplayer task/EpisodeMemory.java：
+// 排除项挂在 goal 上、跨 replan 存活、新目标才 reset、带 TTL、上限防膨胀；
+// 情境判定借 Gw3nhael51/ollaCraft src/agent/recovery.js isActionBlocked/
+// hasContextChanged）：旧连败/错误签名/停滞守卫全是 agentLoop 局部变量，
+// 自我续跑/AI故障续跑/断线续跑一重启就清零，同一招在同一地点失败两次、
+// 续跑后又原样试两次，长任务在「失败→续跑→再失败」里打转烧 API；
+// 间隔着别的动作交替失败也绕过连败计数。现在失败记忆放模块级：
+// 同工具+同目标在同情境（位置<6格、背包没变、同维度）失败>=2次，
+// 派发前直接拒绝执行（不计连败），逼模型先换位置/补前置/换工具；
+// 移动>=6格、背包变化、换维度或 2 分钟 TTL 过期自动解除，成功即清除；
+// 新任务（非续跑）清表，续跑不清——正是 EpisodeMemory 的生命周期。
+const EPISODE_FAIL_TTL_MS = 120000, EPISODE_FAIL_CAP = 128
+const episodeFails = new Map() // key -> {count, x,y,z, inv, dim, expiresAt, msg}
+function episodeKey(tool, args) { // 纯函数
+  const a = (args && typeof args === 'object') ? args : {}
+  const t = a.block || a.item || (tool === 'goto' && [a.x, a.y, a.z].every(v => Number.isFinite(+v))
+    ? Math.floor(+a.x / 4) + ',' + Math.floor(+a.y / 4) + ',' + Math.floor(+a.z / 4) : '')
+  return tool + ':' + t
+}
+function episodeContext(bot) {
+  try {
+    const p = bot.entity.position
+    const inv = bot.inventory.items().map(i => i.name + ':' + i.count).sort().join(',')
+    return { x: p.x, y: p.y, z: p.z, inv, dim: String((bot.game && bot.game.dimension) || '') }
+  } catch { return null }
+}
+function episodeBlocked(entry, ctx, now = Date.now()) { // 纯函数：同情境连败>=2 才拒绝
+  if (!entry || !ctx || entry.count < 2 || now >= entry.expiresAt) return false
+  if (entry.dim !== ctx.dim || entry.inv !== ctx.inv) return false // 换维度/背包变了=情境已变，放行重试
+  return Math.hypot(ctx.x - entry.x, ctx.y - entry.y, ctx.z - entry.z) < 6
+}
+function recordEpisodeOutcome(tool, args, ok, ctx, msg, now = Date.now()) {
+  const key = episodeKey(tool, args)
+  if (ok) { episodeFails.delete(key); return }
+  if (!ctx) return
+  const prev = episodeFails.get(key)
+  const sameCtx = prev && now < prev.expiresAt && episodeBlocked({ ...prev, count: 2 }, ctx, now)
+  if (episodeFails.size >= EPISODE_FAIL_CAP && !prev) { // 防膨胀：清最旧一半（EpisodeMemory 同法）
+    const sorted = [...episodeFails.entries()].sort((a, b) => a[1].expiresAt - b[1].expiresAt)
+    for (const [k] of sorted.slice(0, EPISODE_FAIL_CAP / 2)) episodeFails.delete(k)
+  }
+  episodeFails.set(key, { count: sameCtx ? prev.count + 1 : 1, ...ctx, expiresAt: now + EPISODE_FAIL_TTL_MS, msg: String(msg || '').slice(0, 100) })
+}
+
 async function agentLoop(bot, from, text) {
   if (!cfg.aiKey || !cfg.aiBase) { sayChat(bot, '没配 AI，只能用 !goto !come !follow !mine !stop !status'); return }
   const token = taskToken
   agentRunning = true
   const taskLike = /续跑|去|来|挖|砍|做|点|开|关|发|送|给|找|打|吃|睡|放|建|合成|收集|杀|tp|传送|跟|停|查|报告|设置|使用|记住|忘掉/.test(text)
-  if (!text.startsWith('[续跑]')) { if (taskLike) { currentTask = text; selfResumeCount = 0; aiResumeCount = 0; taskCheckpoint = null } }
+  if (!text.startsWith('[续跑]')) { if (taskLike) { currentTask = text; selfResumeCount = 0; aiResumeCount = 0; taskCheckpoint = null; episodeFails.clear() } } // 新任务清失败记忆，续跑保留（见 EpisodeMemory）
   else if (!currentTask && taskCheckpoint) currentTask = taskCheckpoint.task
   history.push({ role: 'user', content: from + ' 说：' + text })
   try {
@@ -1705,6 +1749,7 @@ async function agentLoop(bot, from, text) {
     const stallSeen = new Map() // 停滞指纹计数（吸收 MemorySmith Replan Governor）：动作+世界状态都没变=原地打转
     let pollStreak = 0 // 连续轮询（status/wait/say）步数，见 isPollingTool
     let unverifiedKey = '', unverifiedStreak = 0 // 同获取工具同目标连着未验证次数，见 unverifiedAcquire
+    let episodeRefusals = 0 // 连续被失败记忆拒绝次数，模型不改招就停下汇报防空转
     const stateFp = () => { try { const p = bot.entity.position; const inv = bot.inventory.items().map(i => i.name + ':' + i.count).sort().join(','); return [p.x.toFixed(0), p.y.toFixed(0), p.z.toFixed(0), Math.round(bot.health || 0), Math.round(bot.food || 0), inv].join('|') } catch { return '' } }
     if (taskLike && !text.startsWith('[续跑]')) saveCheckpoint('任务开始')
     for (let step = 0; ; step++) { // 无轮数限制，做到完成或主人喊停
@@ -1815,6 +1860,21 @@ async function agentLoop(bot, from, text) {
           continue
         }
       }
+      // 任务级失败记忆拒绝（见 episodeBlocked）：同招同情境已失败>=2次不执行、不计连败
+      if (!STALE_EXEMPT.has(out.tool) && !isPollingTool(out.tool)) {
+        const epEntry = episodeFails.get(episodeKey(out.tool, out.args))
+        if (episodeBlocked(epEntry, episodeContext(bot))) {
+          episodeRefusals++
+          log('[系统] 失败记忆拒绝执行 ' + out.tool + '（同情境已失败 ' + epEntry.count + ' 次，第 ' + episodeRefusals + ' 次拒绝）')
+          if (episodeRefusals >= 3) {
+            const reply = '我卡住了：' + out.tool + ' 在这个位置和背包状态下已失败 ' + epEntry.count + ' 次（' + epEntry.msg + '），换招也没换成，先停下，你看看要不要换个方法。'
+            history.push({ role: 'assistant', content: reply }); log(C.blue + '[回复] ' + reply + C.reset); sayChat(bot, reply)
+            recordJournal('卡住停下', reply); currentTask = ''; clearCheckpoint(); return
+          }
+          history.push({ role: 'user', content: '[系统] ' + out.tool + ' 没有执行：同一动作同一目标在当前位置、当前背包下已经失败 ' + epEntry.count + ' 次（' + epEntry.msg + '），原样重试只会再失败。先改变情境再试：走开 6 格以上换个位置/区域，或先补齐/腾空背包改变库存，或换完全不同的工具；情境变了这条限制自动解除。' })
+          continue
+        }
+      }
       log(C.yellow + '[AI→工具] ' + out.tool + ' ' + JSON.stringify(out.args || {}) + C.reset)
       let result
       setStatus('调用工具 ' + out.tool)
@@ -1834,6 +1894,10 @@ async function agentLoop(bot, from, text) {
       unverifiedStreak = unverifiedNote ? (uvKey === unverifiedKey ? unverifiedStreak + 1 : 1) : 0
       unverifiedKey = unverifiedNote ? uvKey : ''
       if (unverifiedNote) log('[系统] 未验证成功（第' + unverifiedStreak + '次）：' + unverifiedNote)
+      if (!eventInterrupted && !STALE_EXEMPT.has(out.tool) && !isPollingTool(out.tool)) {
+        recordEpisodeOutcome(out.tool, out.args, !result.startsWith('失败:') && !unverifiedNote, episodeContext(bot), unverifiedNote || result)
+        episodeRefusals = 0 // 真执行了一步，拒绝计数清零
+      }
       lastToolFailed = result.startsWith('失败:') && !eventInterrupted
       if (lastToolFailed) lastFailure = result.slice(3)
       else if (!eventInterrupted) { aiResumeCount = 0; staleRejects = 0 } // 有一步真成功：接口恢复、世界稳定，续跑/过期作废额度清零；被事件打断的「成功」不算
