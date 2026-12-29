@@ -821,6 +821,24 @@ function recentUnreachable(pos, botPos, now = Date.now()) {
 function clearUnreachableNear(pos) {
   for (const [k, e] of unreachablePlaces) if (Math.hypot(pos.x - e.tx, pos.y - e.ty, pos.z - e.tz) < 6) unreachablePlaces.delete(k)
 }
+// 堆内存压力守卫（吸收 cxk1923455/minecraft-ai-companion src/pathfinder-budget.mjs
+// 的 heapRatio 保护）：Termux 手机内存小，复杂地形 A* 前沿无限扩展会把进程
+// OOM 杀掉，长任务连检查点都来不及存。旧逻辑只限 thinkTimeout 时间、不看堆：
+// 时间没到堆先爆。现在寻路前和寻路中（卡住检测 tick）都查堆占用，超 V8 上限
+// 80% 就先试 GC，仍超限立刻中止本次寻路并回喂模型换近处中转点分段走，
+// 保住进程和任务，而不是硬撑到崩溃。
+function heapPressure(used, limit) { // 纯函数：返回占用比，数据无效返回 0
+  return (Number.isFinite(used) && Number.isFinite(limit) && limit > 0) ? used / limit : 0
+}
+function heapTooHigh() {
+  try {
+    const ratio = heapPressure(process.memoryUsage().heapUsed, require('v8').getHeapStatistics().heap_size_limit)
+    if (ratio < 0.8) return 0
+    if (global.gc) { try { global.gc() } catch {} }
+    const after = heapPressure(process.memoryUsage().heapUsed, require('v8').getHeapStatistics().heap_size_limit)
+    return after >= 0.8 ? after : 0
+  } catch { return 0 }
+}
 async function gotoNear(bot, pos, range) {
   if (agentRunning) setStatus('寻路中')
   // 进展感知寻路（吸收 MC-CIV 的 thinkTimeout + 无进展放弃）：不可达/被堵目标
@@ -837,6 +855,8 @@ async function gotoNear(bot, pos, range) {
   const dist = () => bot.entity ? bot.entity.position.distanceTo(pos) : Infinity
   const remembered = dist() > r + 2 ? recentUnreachable(pos, bot.entity?.position) : null
   if (remembered) throw new Error('这个地点约10分钟内刚寻路失败过（' + remembered.reason + '），已记住不再重复走同一条死路；换个目标，或先走到16格外的另一个方向再接近，或等几分钟再试')
+  const heapRatio = heapTooHigh()
+  if (heapRatio) throw new Error('手机内存压力过高（堆已用 ' + Math.round(heapRatio * 100) + '%），已停止扩展寻路防进程崩溃丢任务；先 goto 一个 16 格内的近处中转点分段走，或等一会儿再试，不要直接寻路去远目标')
   for (let attempt = 0; attempt < 2; attempt++) {
     let best = dist(), lastProgress = Date.now(), timer
     let lastPos = bot.entity ? bot.entity.position.clone() : null, lastMoved = Date.now()
@@ -849,6 +869,12 @@ async function gotoNear(bot, pos, range) {
         if (bot._edgeStop && now - bot._edgeStop.at < 2000 && d > r + 1) { // 悬崖刹停：不等卡住计时，立刻回喂换路线
           clearInterval(timer)
           reject(new Error('EDGE:' + (Number.isFinite(bot._edgeStop.drop) ? bot._edgeStop.drop : '8+')))
+          return
+        }
+        if (heapTooHigh()) { // 寻路中堆爆涨：中止扩展，保进程
+          clearInterval(timer)
+          try { bot.pathfinder.setGoal(null); bot.clearControlStates() } catch {}
+          reject(new Error('HEAP'))
           return
         }
         const immobile = now - lastMoved > 8000 && !bot.targetDigBlock // 原地不动8s（挖路豁免）
@@ -868,6 +894,7 @@ async function gotoNear(bot, pos, range) {
       log('[寻路] 返回但未到达，自动重新寻路一次')
     } catch (e) {
       if (token !== taskToken || toolCancelled(bot, gen)) throw new Error('已取消（喊停/超时/世界事件），停止寻路') // 主人已喊停或工具已超时，不重试
+      if (e.message === 'HEAP') throw new Error('寻路中手机内存压力过高已中止（防进程 OOM 崩溃丢任务）；先 goto 一个 16 格内的近处中转点分段走，或等一会儿再试')
       if (!/^(STUCK|EDGE):/.test(e.message || '')) throw e
       const edge = e.message.startsWith('EDGE:')
       if (attempt) { rememberUnreachable(pos, bot.entity?.position, edge ? '前方悬崖刹停' : '重规划后仍卡住'); throw new Error(edge
