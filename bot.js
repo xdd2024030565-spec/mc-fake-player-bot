@@ -1489,6 +1489,48 @@ function validateToolArgs(name, args, knownTools) { // 纯函数：合法返回 
   return null
 }
 
+// 失败分类恢复（吸收 Kevin-Liu-01/Minecraft-Agent recovery/retry.py 的
+// classify_error + suggest_alternative_args + adjust_position_args）：旧逻辑
+// 失败只回喂原文+通用连败警告，模型常原样重试或乱换。按错误类别给确定性
+// 下一步：寻路类给轮换方向的偏移中转点（不是微调终点）、资源没找到给同类
+// 替代 id（橡木没了试白桦/云杉、矿石试深板岩变体）、缺前置（背包没材料/
+// 附近没工作台熔炉）先补前置、名字写错别同拼写重试。只作提示不自动执行，
+// 最终仍由模型看感知决定；纯函数可单测。
+const LOG_ALTERNATIVES = ['oak_log', 'birch_log', 'spruce_log', 'jungle_log', 'acacia_log', 'dark_oak_log', 'mangrove_log', 'cherry_log']
+function recoveryHint(tool, args, result, attempt = 1) { // 纯函数：成功/未知错误返回 ''
+  const r = String(result || '')
+  if (!r.startsWith('失败:')) return ''
+  const a = (args && typeof args === 'object') ? args : {}
+  const target = String(a.block || a.item || '')
+  if (/没有叫 .+ 的(方块|物品)/.test(r))
+    return '\n[恢复策略] 这是名字写错不是没资源：别用同一拼写重试，从当前感知里抄一个真实存在的英文 id 再试。'
+  if (/附近\d*格?(内)?没有(熔炉|箱子|床)|没有工作台|材料不够或附近没有工作台/.test(r))
+    return '\n[恢复策略] 缺设施不是动作失败：先合成/放置一个，或换个区域找，别在原地重试同一步。'
+  if (/背包里没有|背包没有|材料不够|没有燃料|手里没拿/.test(r))
+    return '\n[恢复策略] 缺前置物品：先看感知核对背包真实库存，缺什么先挖/合成/捡什么，补齐前别重试同一步。'
+  if (/寻路|不可达|被堵|没真正到达|卡住/.test(r)) {
+    if (tool === 'goto' && [a.x, a.y, a.z].every(v => Number.isFinite(+v))) {
+      const dirs = [[1, 0], [0, 1], [-1, 0], [0, -1]]
+      const [dx, dz] = dirs[Math.max(0, attempt - 1) % 4]
+      const off = 4 * Math.max(1, attempt)
+      return '\n[恢复策略] 寻路类失败先换接近路线：先 goto(' + (+a.x + dx * off) + ',' + (+a.y) + ',' + (+a.z + dz * off) + ') 这个偏移中转点，再从那边接近终点；中转点也到不了就换区域，别直冲同一条死路。'
+    }
+    return '\n[恢复策略] 寻路类失败：先退开几格换方向接近，或换个目标，别沿同一路线重试。'
+  }
+  if (/没找到|附近\d*格(内)?没有|看不见/.test(r)) {
+    if (target.endsWith('_log')) {
+      const alts = LOG_ALTERNATIVES.filter(x => x !== target).slice(0, 3).join('/')
+      return '\n[恢复策略] 附近没有 ' + target + ' 不等于没木头：看感知里实际有什么树，改挖同类替代 ' + alts + ' 中真实存在的一种，别死磕这一种。'
+    }
+    if (target.endsWith('_ore') && !target.startsWith('deepslate_'))
+      return '\n[恢复策略] 附近没有 ' + target + '：试深板岩变体 deepslate_' + target + '，或换个区域/深度找，别在原地重试。'
+    if (target.startsWith('deepslate_') && target.endsWith('_ore'))
+      return '\n[恢复策略] 附近没有 ' + target + '：试普通变体 ' + target.slice(10) + '，或换个区域/深度找，别在原地重试。'
+    return '\n[恢复策略] 目标不在附近：先换个区域或方向找（看感知确认），别在原地用同一参数重试。'
+  }
+  return ''
+}
+
 async function agentLoop(bot, from, text) {
   if (!cfg.aiKey || !cfg.aiBase) { sayChat(bot, '没配 AI，只能用 !goto !come !follow !mine !stop !status'); return }
   const token = taskToken
@@ -1708,7 +1750,7 @@ async function agentLoop(bot, from, text) {
         currentTask = ''; clearCheckpoint()
         return
       }
-      history.push({ role: 'user', content: '[工具结果] ' + result + (eventInterrupted ? '（执行期间发生世界事件打断：此结果可能未真正完成、状态已变，不要直接当成功，先按下一条事件和最新感知核实再继续；这不算工具本身失败）' : '') + (errSigStreak === 2 ? '\n[系统] 同一工具已两次报同一个错误，换坐标/换参数没用：先补前置条件（缺工具就先合成、不可达就换区域）或换完全不同的工具，再失败一次我会停下汇报。' : '') + (failStreak >= 3 ? '\n[系统] 同一操作已连败 ' + failStreak + ' 次，禁止原样重试：换工具/换参数/先感知确认，做不到就汇报卡点。' : '') + (coarseFail >= 4 && failStreak < 3 ? '\n[系统] 同类动作 ' + out.tool + ' 已连败 ' + coarseFail + ' 次，不要只微调坐标/参数继续试：换工具、换区域或先感知确认，做不到就汇报卡点。' : '') + (ppCycles === 2 ? '\n[系统] 你正在两个动作之间来回往返（A-B-A-B）且背包零收益，属于往返死循环：严禁继续这两个动作，立刻换全新方向/目标或完全不同的工具打破循环。' : '') + (cyc.reps === 2 ? '\n[系统] 你正在重复同一组 ' + cyc.len + ' 步动作（已 ' + cyc.reps + ' 轮）且背包毫无进展，属于多步死循环：严禁再按这个顺序做，立刻换全新目标/区域或完全不同的工具打破循环，再重复一轮我会停下汇报。' : '') + (stallCount >= 3 ? '\n[系统] 你已在世界状态不变的情况下重复同一动作 ' + stallCount + ' 次，属于原地打转：立刻换工具/换目标/先感知，做不到就汇报卡点，不要再重复。' : '') + (pollingVerdict(pollStreak) === 'warn' ? '\n[系统] 你已连续 ' + pollStreak + ' 步只等待/查状态：等的东西好了就立刻做下一步真动作，还没好就说明在等什么；再轮询下去我会停下汇报。' : '') })
+      history.push({ role: 'user', content: '[工具结果] ' + result + (eventInterrupted ? '（执行期间发生世界事件打断：此结果可能未真正完成、状态已变，不要直接当成功，先按下一条事件和最新感知核实再继续；这不算工具本身失败）' : '') + (lastToolFailed ? recoveryHint(out.tool, out.args, result, Math.max(failStreak, coarseFail)) : '') + (errSigStreak === 2 ? '\n[系统] 同一工具已两次报同一个错误，换坐标/换参数没用：先补前置条件（缺工具就先合成、不可达就换区域）或换完全不同的工具，再失败一次我会停下汇报。' : '') + (failStreak >= 3 ? '\n[系统] 同一操作已连败 ' + failStreak + ' 次，禁止原样重试：换工具/换参数/先感知确认，做不到就汇报卡点。' : '') + (coarseFail >= 4 && failStreak < 3 ? '\n[系统] 同类动作 ' + out.tool + ' 已连败 ' + coarseFail + ' 次，不要只微调坐标/参数继续试：换工具、换区域或先感知确认，做不到就汇报卡点。' : '') + (ppCycles === 2 ? '\n[系统] 你正在两个动作之间来回往返（A-B-A-B）且背包零收益，属于往返死循环：严禁继续这两个动作，立刻换全新方向/目标或完全不同的工具打破循环。' : '') + (cyc.reps === 2 ? '\n[系统] 你正在重复同一组 ' + cyc.len + ' 步动作（已 ' + cyc.reps + ' 轮）且背包毫无进展，属于多步死循环：严禁再按这个顺序做，立刻换全新目标/区域或完全不同的工具打破循环，再重复一轮我会停下汇报。' : '') + (stallCount >= 3 ? '\n[系统] 你已在世界状态不变的情况下重复同一动作 ' + stallCount + ' 次，属于原地打转：立刻换工具/换目标/先感知，做不到就汇报卡点，不要再重复。' : '') + (pollingVerdict(pollStreak) === 'warn' ? '\n[系统] 你已连续 ' + pollStreak + ' 步只等待/查状态：等的东西好了就立刻做下一步真动作，还没好就说明在等什么；再轮询下去我会停下汇报。' : '') })
       await compressIfNeeded()
     }
     log(C.blue + '[回复] 这事有点复杂，我先做到这，你看看还差啥' + C.reset)
