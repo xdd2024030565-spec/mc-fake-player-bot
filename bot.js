@@ -328,6 +328,24 @@ function parseGoal(text) {
 function countGoal(bot, goal) {
   try { const re = new RegExp(goal.pat); return bot.inventory.items().filter(i => re.test(i.name)).reduce((s, i) => s + i.count, 0) } catch { return 0 }
 }
+// 背包新鲜度门（吸收 TheMasonX/MemorySmith.Agent AgentBackgroundService.cs 的
+// IsInventoryStale：死亡/新目标后背包可能还是旧快照，IsComplete 必须推迟到
+// 新鲜状态到达，防 /clear 或掉落未同步时误判完成）：旧逻辑死亡/重生后立刻
+// 按 bot.inventory 验收，服务器还没把掉落清空同步过来时，旧库存会让收集
+// 任务假达标收工。现在死亡与每次 spawn（重生/重连）都标记背包过期并记
+// 指纹；指纹变了（同步已到）或 15 秒窗口过完（同步已定型）才算新鲜，
+// 过期期间的达标验收一律推迟复验，不放行也不误报未达标。
+let inventoryStale = null // { since, fp, why }
+function invFingerprint(bot) {
+  try { return bot.inventory.items().map(i => i.name + ':' + i.count).sort().join(',') } catch { return '' }
+}
+function markInventoryStale(bot, why) { inventoryStale = { since: Date.now(), fp: invFingerprint(bot), why } }
+function inventoryStaleVerdict(stale, now, fp) { // 纯函数：返回过期原因，''=新鲜
+  if (!stale) return ''
+  if (now - stale.since > 15000) return '' // 窗口过完，同步已定型
+  if (fp !== stale.fp) return '' // 背包已变化，新状态已同步到
+  return stale.why || '背包状态待同步'
+}
 
 // ---- 对话历史 + 上下文压缩 ----
 let history = savedHistory.filter(h => !/调用工具|<tool_call>|DSML|invoke name=/.test(h.content || '')) // 重启恢复，过滤工具残片防模仿
@@ -2042,6 +2060,14 @@ async function agentLoop(bot, from, text) {
         // postcondition 验收：模型说完成不算数，背包增量够数才放行；不够回喂真实进度续做（最多 3 次重规划）
         if (taskLike && taskGoal && toolsUsed > 0 && postReplans < 3 && !/失败|卡住|没找到|找不到|做不到|等你/.test(String(out.reply || ''))) {
           const got = countGoal(bot, taskGoal) - taskGoal.baseline
+          const invStaleWhy = inventoryStaleVerdict(inventoryStale, Date.now(), invFingerprint(bot))
+          if (!invStaleWhy) inventoryStale = null
+          if (got >= taskGoal.target && invStaleWhy) { // 新鲜度门：旧背包假达标不放行，等同步后复验
+            log('[验收] 背包过期（' + invStaleWhy + '），达标验收推迟，同步后复验')
+            history.push({ role: 'user', content: '[系统验收] 你刚死亡/重生或重连，背包可能还没同步（掉落物可能已不在身上），暂时不能按当前背包确认完成。先感知核对真实背包和位置，确认东西还在再汇报完成；不在了就继续补齐或回去捡。' })
+            await new Promise(r => setTimeout(r, 3000))
+            continue
+          }
           if (got < taskGoal.target) {
             postReplans++
             log('[验收] 未达标：' + taskGoal.label + ' 已新增 ' + got + '/' + taskGoal.target + '，续做（重规划 ' + postReplans + '/3）')
@@ -2532,11 +2558,12 @@ function start() {
     const p = bot.entity && bot.entity.position
     const where = p ? '约 ' + Math.round(p.x) + ',' + Math.round(p.y) + ',' + Math.round(p.z) : '未知位置'
     log('死亡（' + where + '），自动复活')
+    markInventoryStale(bot, '刚死亡，掉落未同步') // 新鲜度门：防旧背包假达标
     interruptForWorldEvent(bot, 'death', '我死了，死亡地点' + where + recentDamageText(bot._lastDamage) + '，掉落物可能在那里；复活后先确认位置和背包，决定回去捡还是继续原任务')
     if (currentTask) saveCheckpoint('死亡于' + where + '，复活后继续')
     startRespawnWatchdog(bot)
   })
-  bot.on('spawn', () => confirmRespawn(bot)) // 复活确认：作废复活重试计时器
+  bot.on('spawn', () => { confirmRespawn(bot); if (inventoryStale && invFingerprint(bot) !== inventoryStale.fp) inventoryStale = null; else markInventoryStale(bot, '刚重生/重连，背包待同步') }) // 复活确认+新鲜度门（指纹已变=同步已到，不再标记）
   bot.on('kicked', (r) => log('被踢:', r))
   bot.on('error', (e) => log('错误:', e.message))
   bot.on('end', (reason) => {
