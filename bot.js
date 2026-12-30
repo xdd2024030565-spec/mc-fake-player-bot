@@ -573,6 +573,19 @@ function respawnRetryDelay(tries) { return tries < 3 ? 3000 : 8000 } // 纯函�
 // 断开走退避重连（60s 给 Dialog 登录排队留足时间），end 只认当前连接且只处理一次。
 function spawnTimeoutDue(startedAt, now, spawned, isCurrent) { return isCurrent && !spawned && now - startedAt >= 60000 } // 纯函数
 function endEventStale(bot, cur) { return bot !== cur || !!bot._ended } // 纯函数
+// 工具派发前连接预检（吸收 yuniko-software/minecraft-mcp-server
+// src/tool-factory.ts + bot-connection.ts checkConnectionAndReconnect：
+// 每个工具执行前先查连接状态，断了就不派发）：旧逻辑只在 end 事件里
+// 作废旧循环，end 还没到/被踢后 entity 已空的窗口里 perception 直接
+// 抛错，长任务被记成「出错停下」丢掉，或工具在死连接上连败计入失败
+// 记忆。现在每轮思考前和工具派发前都预检：连接不是当前/已结束/还没
+// 进世界就存检查点停下等重连续跑，不烧 API、不计连败、不清检查点。
+function connectionVerdict(bot, cur) { // 纯函数：''=可执行，否则原因
+  if (!bot || bot !== cur) return 'stale'
+  if (bot._ended) return 'ended'
+  if (!bot.entity || !bot.entity.position) return 'not-spawned'
+  return ''
+}
 // 自有氧气追踪（吸收 thereisnotime/golemkit src/adapters/minecraft-java/air.ts
 // trackOwnAir）：mineflayer 会把任何实体 metadata 里的 air_supply 写进
 // bot.oxygenLevel，附近生物下水/上岸就会覆盖假人自己的氧气——防溺水反射
@@ -805,6 +818,7 @@ function invSummary(bot) {
   return shown + (entries.length > 25 ? ' 等' + entries.length + '种' : '') || '空'
 }
 function perception(bot) {
+  if (!bot || !bot.entity || !bot.entity.position) return '（还没进入世界/连接已断，感知不可用）'
   const p = bot.entity.position
   const tod = bot.time ? bot.time.timeOfDay : 0
   const when = tod < 12000 ? '白天' : tod < 13800 ? '黄昏' : tod < 22200 ? '夜晚' : '黎明'
@@ -1886,6 +1900,8 @@ async function agentLoop(bot, from, text) {
         if (token === taskToken && bot === currentBot) { log('[自主] 等复活超时，任务检查点保留，复活后重发指令即可续'); sayChat(bot, '我死了还没复活成功，任务先存着，复活后你喊我继续。') }
         setStatus(''); return
       }
+      { const cv = connectionVerdict(bot, currentBot) // 连接预检：断线窗口不思考不派发，存检查点等重连续跑
+        if (cv) { if (taskLike && currentTask) saveCheckpoint('连接未就绪（' + cv + '），等待重连后继续'); log('[自主] 连接未就绪（' + cv + '），任务检查点保留，等重连后自动续跑'); setStatus(''); return } }
       const reflex = await survivalReflex(bot)
       if (reflex) history.push({ role: 'user', content: '[系统] 生存反射：' + reflex + '继续原任务。' })
       const supply = supplyWatch(bot)
@@ -2003,6 +2019,8 @@ async function agentLoop(bot, from, text) {
           continue
         }
       }
+      { const cv = connectionVerdict(bot, currentBot) // 派发前再查一次：思考期间断线不把工具发到死连接上计连败
+        if (cv) { if (taskLike && currentTask) saveCheckpoint('派发 ' + out.tool + ' 前连接未就绪（' + cv + '），等待重连后继续'); log('[自主] 派发前连接未就绪（' + cv + '），' + out.tool + ' 未执行，检查点保留等重连续跑'); setStatus(''); return } }
       log(C.yellow + '[AI→工具] ' + out.tool + ' ' + JSON.stringify(out.args || {}) + C.reset)
       let result
       setStatus('调用工具 ' + out.tool)
