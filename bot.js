@@ -736,6 +736,51 @@ function wrapMovementTickEnd(bot) {
     return result
   }
 }
+// 不可解析包守卫（吸收 bitsofchris/augi-craft runtime/bot/packet-guard.js
+// installPacketGuard）：26.x 服务器会发协议库解析不了的 play 包（自定义物品
+// NBT 等），旧逻辑 deserializer 抛错->error->断线，服务器每次登录都重发同一
+// 包时就陷入登录即掉线循环，长任务永远续不上。现在只在 play 阶段跳过解析
+// 失败的单个包（换成无害占位包），登录/配置阶段的坏包照常抛出不掩盖真
+// 问题；deserializer 随状态切换被替换，所以 state/packet 事件时都要重补
+// 丁（packet 事件兜底某些版本替换时机在 state 事件之后）。跳过计数只记
+// 前 5 次和每 100 次，防刷屏；不碰登录/公告/纯净逻辑。
+function packetIdFromBuffer(buf) { // 纯函数：读首个 varint 包 id，读不出返回 -1
+  if (!buf || !buf.length) return -1
+  let id = 0, shift = 0
+  for (let i = 0; i < 5 && i < buf.length; i++) {
+    id |= (buf[i] & 0x7f) << shift
+    if (!(buf[i] & 0x80)) return id
+    shift += 7
+  }
+  return -1
+}
+function shouldSkipPacket(state) { return state === 'play' } // 纯函数：仅 play 阶段可跳
+function installPacketGuard(bot) {
+  const client = bot._client
+  if (!client || client._packetGuardInstalled) return
+  client._packetGuardInstalled = true
+  let skipped = 0
+  const patch = () => {
+    const d = client.deserializer
+    if (!d || d._packetGuard || typeof d.parsePacketBuffer !== 'function') return
+    d._packetGuard = true
+    const parse = d.parsePacketBuffer.bind(d)
+    d.parsePacketBuffer = (buf) => {
+      try { return parse(buf) } catch (err) {
+        if (!shouldSkipPacket(client.state)) throw err // 登录/配置坏包不掩盖
+        skipped++
+        if (skipped <= 5 || skipped % 100 === 0) {
+          log('[自主] 跳过不可解析的 play 包 id=0x' + Math.max(0, packetIdFromBuffer(buf)).toString(16) +
+            '（' + (buf ? buf.length : 0) + ' 字节，累计第 ' + skipped + ' 个）：' + String(err && err.message).slice(0, 100))
+        }
+        return { data: { name: 'skipped_unparseable_packet', params: {} }, metadata: { size: buf ? buf.length : 0 }, buffer: buf, fullBuffer: buf }
+      }
+    }
+  }
+  patch()
+  client.on('state', patch)
+  client.on('packet', patch)
+}
 function installPositionGuard(bot) {
   let cache = null, consecutiveBad = 0, gaveUp = false
   bot.on('physicsTick', () => {
@@ -2413,6 +2458,7 @@ function start() {
   trackDamageCause(bot) // 记录伤害来源，掉血/死亡事件带原因给模型
   installPositionGuard(bot) // 坐标 NaN 就地修复，防击退污染后长任务冻结
   wrapMovementTickEnd(bot) // 移动包后补 tick_end，防新版服务端限流踢人
+  installPacketGuard(bot) // play 阶段不可解析包跳过，防登录即掉线循环
   const connectAt = Date.now()
   bot._spawnTimer = setTimeout(() => {
     if (spawnTimeoutDue(connectAt, Date.now(), !!bot.entity, bot === currentBot)) {
