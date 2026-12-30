@@ -1007,7 +1007,20 @@ function navStagnation(state, pos, d, now, digging) {
   const etaCapMs = Math.min(90000, Math.max(25000, state.startDist * 1200))
   return (now - state.lastMeaningful > 10000) || (now - state.lastDistProgress > etaCapMs)
 }
-async function gotoNear(bot, pos, range) {
+// 低血寻路刹停（吸收 Vinciepincie/bulba-pathfinder src/plugin.ts 的
+// minHealth/checkMinHealth：血低于地板且身体有支撑时停目标，不在半空停）。
+// 适配：旧逻辑 survivalReflex 只在工具步与步之间吃东西，一次长 goto 途中
+// 被怪追打血掉到危险值也照走不误，走完（或走死）才轮到吃/逃。现寻路中
+// 血从地板上方跌破 6（与 survivalReflex 吃饭阈值一致）且已落地、还没到
+// 目标附近就中止回喂模型先吃/逃；出发时已低血不拦（去找食物/主人的路
+// 不能断），flee 显式豁免（逃命正是低血时），目标不记不可达（不是路的问题）。
+const NAV_MIN_HEALTH = 6
+function lowHealthNavStop(startHp, hp, onGround, dist, range) { // 纯函数
+  return typeof startHp === 'number' && typeof hp === 'number' &&
+    startHp > NAV_MIN_HEALTH && hp <= NAV_MIN_HEALTH && hp > 0 &&
+    onGround !== false && dist > range + 1
+}
+async function gotoNear(bot, pos, range, opts) {
   if (agentRunning) setStatus('寻路中')
   // 进展感知寻路（吸收 MC-CIV 的 thinkTimeout + 无进展放弃）：不可达/被堵目标
   // 不再挂满工具 watchdog 的 180s，20s 没靠近就快速报错回喂模型换目标/换路线；
@@ -1030,6 +1043,7 @@ async function gotoNear(bot, pos, range) {
     let timer
     const startNow = Date.now()
     const navState = { best: dist(), startDist: dist(), lastDistProgress: startNow, lastMeaningful: startNow, anchorAt: startNow, anchorPos: bot.entity ? { x: bot.entity.position.x, y: bot.entity.position.y, z: bot.entity.position.z } : null, anchorBest: dist() }
+    const startHp = bot.health
     const stuck = new Promise((_, reject) => {
       timer = setInterval(() => {
         if (toolCancelled(bot, gen)) { clearInterval(timer); reject(new Error('CANCELLED')); return }
@@ -1043,6 +1057,12 @@ async function gotoNear(bot, pos, range) {
           clearInterval(timer)
           try { bot.pathfinder.setGoal(null); bot.clearControlStates() } catch {}
           reject(new Error('LAG:' + (bot._lagStop.lagMs / 1000).toFixed(1)))
+          return
+        }
+        if (!(opts && opts.allowLowHealth) && lowHealthNavStop(startHp, bot.health, bot.entity && bot.entity.onGround, d, r)) {
+          clearInterval(timer)
+          try { bot.pathfinder.setGoal(null); bot.clearControlStates() } catch {}
+          reject(new Error('LOWHP:' + Math.round(bot.health)))
           return
         }
         if (heapTooHigh()) { // 寻路中堆爆涨：中止扩展，保进程
@@ -1067,6 +1087,7 @@ async function gotoNear(bot, pos, range) {
       log('[寻路] 返回但未到达，自动重新寻路一次')
     } catch (e) {
       if (token !== taskToken || toolCancelled(bot, gen)) throw new Error('已取消（喊停/超时/世界事件），停止寻路') // 主人已喊停或工具已超时，不重试
+      if (/^LOWHP:/.test(e.message || '')) throw new Error('寻路途中血量跌到 ' + e.message.slice(6) + ' 已刹停（目标本身没问题，别记死路）；先 eat 吃东西回血、或 flee 逃离追打你的怪，血回上来再继续原任务，不要带伤硬走')
       if (e.message === 'HEAP') throw new Error('寻路中手机内存压力过高已中止（防进程 OOM 崩溃丢任务）；先 goto 一个 16 格内的近处中转点分段走，或等一会儿再试')
       if (/^LAG:/.test(e.message || '')) throw new Error('寻路期间事件循环卡顿 ' + e.message.slice(4) + 's 已中止寻路（防 keep-alive 超时被踢丢任务，目标本身未必不可达）；先 goto 一个 16 格内的近处中转点分段走，不要直接寻路去远目标')
       if (!/^(STUCK|EDGE):/.test(e.message || '')) throw e
@@ -1243,7 +1264,7 @@ const tools = {
     const p = bot.entity.position
     let dx = 16, dz = 0
     if (h) { const vx = p.x - h.position.x, vz = p.z - h.position.z; const len = Math.hypot(vx, vz) || 1; dx = vx / len * 16; dz = vz / len * 16 }
-    await gotoNear(bot, new Vec3(p.x + dx, p.y, p.z + dz), 2).catch(() => {})
+    await gotoNear(bot, new Vec3(p.x + dx, p.y, p.z + dz), 2, { allowLowHealth: true }).catch(() => {})
     return '已逃离到 ' + Math.round(bot.entity.position.x) + ',' + Math.round(bot.entity.position.z)
   },
   async place_block(bot, a) {
