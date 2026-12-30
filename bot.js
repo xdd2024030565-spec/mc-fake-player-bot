@@ -342,10 +342,29 @@ function suggestedTemperature(pressure, formatRetries) {
   const p = Math.max(0, Math.min(4, pressure || 0))
   return Math.round((0.3 + p * 0.15) * 100) / 100 // 0.3 -> 0.9
 }
+// AI 限流熔断冷却（吸收 Parth308/minecraft-ai-civilization broker/rateLimiter.js
+// 的 circuit breaker：限流后进入冷却期而不是每次调用都硬撞）：旧逻辑完全
+// 不看 Retry-After，429 后 3s/6s 就重试、续跑也只等 20/40/80s，服务端要求
+// 等 2 分钟时三次续跑额度全烧在限流窗口里，长任务误判接口故障死掉；并行
+// 闲聊/压缩请求还会同时硬撞把限流拖长。现在解析 Retry-After（秒数或
+// HTTP 日期），重试与续跑退避都至少等够它（封顶防服务端给离谱值），且
+// 冷却期全进程共享：冷却未过的新请求先等（封顶 90s）再发，不硬撞。
+function parseRetryAfterMs(v, now = Date.now()) { // 纯函数
+  if (v === undefined || v === null || v === '') return 0
+  const t = String(v).trim()
+  if (/^\d+$/.test(t)) return +t * 1000
+  const at = Date.parse(t)
+  return Number.isFinite(at) ? Math.max(0, at - now) : 0
+}
+function aiBackoffMs(attempt, retryAfterMs) { return Math.max(attempt * 3000, Math.min(retryAfterMs || 0, 60000)) } // 纯函数
+function aiResumeDelayMs(count, retryAfterMs) { return Math.max(20000 * 2 ** (count - 1), Math.min(retryAfterMs || 0, 180000)) } // 纯函数
+let aiCooldownUntil = 0
 async function aiChat(model, messages, maxTokens, temperature) {
-  let lastErr
+  const cooldownWait = Math.min(aiCooldownUntil - Date.now(), 90000)
+  if (cooldownWait > 1000) { log('[AI] 限流冷却中，等 ' + Math.round(cooldownWait / 1000) + 's 再请求'); await new Promise(r => setTimeout(r, cooldownWait)) }
+  let lastErr, lastRetryAfterMs = 0
   for (let attempt = 0; attempt < 3; attempt++) {
-    if (attempt) await new Promise(r => setTimeout(r, attempt * 3000)) // 退避 3s/6s
+    if (attempt) await new Promise(r => setTimeout(r, aiBackoffMs(attempt, lastRetryAfterMs))) // 退避 3s/6s，限流时等够 Retry-After
     const ctrl = new AbortController()
     const timer = setTimeout(() => ctrl.abort(), 45000)
     try {
@@ -363,6 +382,9 @@ async function aiChat(model, messages, maxTokens, temperature) {
       // 401/403/400 等 4xx 是配置问题，重试无用，标记后上层直接停不空转
       lastErr.status = res.status
       lastErr.retryable = res.status === 429 || res.status >= 500
+      lastRetryAfterMs = (res.status === 429 || res.status === 503) ? parseRetryAfterMs(res.headers && res.headers.get && res.headers.get('retry-after')) : 0
+      lastErr.retryAfterMs = lastRetryAfterMs
+      if (lastRetryAfterMs > 0) aiCooldownUntil = Math.max(aiCooldownUntil, Date.now() + lastRetryAfterMs)
       if (!lastErr.retryable) throw lastErr
       log('[AI] 请求失败(' + msg + ')，重试中 ' + (attempt + 1) + '/3')
     } catch (e) {
@@ -2128,7 +2150,7 @@ async function agentLoop(bot, from, text) {
     // 最多 3 次），主人喊停（token 变）或 4xx 配置错误绝不续跑。
     if (taskLike && currentTask && token === taskToken && e.retryable && aiResumeCount < 3) {
       aiResumeCount++
-      const delay = 20000 * 2 ** (aiResumeCount - 1)
+      const delay = aiResumeDelayMs(aiResumeCount, e.retryAfterMs) // 限流时等够 Retry-After 再续跑，不把额度烧在冷却窗口里
       log('[自主] AI 接口故障，' + delay / 1000 + 's 后自动续跑任务（第' + aiResumeCount + '/3 次）')
       if (aiResumeCount === 1) sayChat(bot, '我这边连接抖了一下，任务没丢，稍后自动继续。')
       const resumeTask = currentTask
