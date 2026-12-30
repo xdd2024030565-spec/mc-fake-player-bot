@@ -1162,19 +1162,38 @@ const tools = {
     return '已逃离到 ' + Math.round(bot.entity.position.x) + ',' + Math.round(bot.entity.position.z)
   },
   async place_block(bot, a) {
+    // 放置回读验证（吸收 NoblerWorks-HQ/minecraft-agentic src/repair.js
+    // missingBlocks/failureReport：放完等服务器回声再回读世界，缺了才
+    // 诊断「下面是什么/此处现在是什么」）：旧逻辑 placeBlock 不抛错就报
+    // 成功，服务器拒绝（无支撑的火把/门、目标被占、纯净模式拦截）时模型
+    // 拿着假进展继续下一步，建筑类长任务越盖越缺还不自知。现在每面依托
+    // 放完等 600ms 回读目标格：真落位才报成功，没落位换一面依托再试，
+    // 全失败抛带诊断的错误逼模型补支撑/换位置，别原样重试。
     const it = findItem(bot, a.block)
     if (!it) throw new Error('背包里没有 ' + a.block)
-    const dest = new Vec3(+a.x, +a.y, +a.z)
+    const dest = new Vec3(Math.floor(+a.x), Math.floor(+a.y), Math.floor(+a.z))
     await gotoNear(bot, dest, 3).catch(() => {})
+    const at0 = bot.blockAt(dest)
+    if (at0 && at0.name === it.name) return dest.x + ',' + dest.y + ',' + dest.z + ' 已经是 ' + it.name + '，不用再放'
+    if (at0 && !/^(air|cave_air|void_air|water|lava|short_grass|tall_grass|fern|dead_bush|snow)$/.test(at0.name))
+      throw new Error('目标位置 ' + dest.x + ',' + dest.y + ',' + dest.z + ' 已被 ' + at0.name + ' 占着，放不进去；换个坐标或先挖掉它')
     await bot.equip(it, 'hand')
+    let tried = 0, lastErr = ''
     for (const off of [[0, -1, 0], [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1], [0, 1, 0]]) {
       const ref = bot.blockAt(dest.offset(off[0], off[1], off[2]))
-      if (ref && ref.name !== 'air') {
-        await bot.placeBlock(ref, new Vec3(-off[0], -off[1], -off[2]))
-        return '已在 ' + a.x + ',' + a.y + ',' + a.z + ' 放置 ' + it.name
-      }
+      if (!ref || /^(air|cave_air|void_air|water|lava)$/.test(ref.name)) continue
+      tried++
+      try { await bot.placeBlock(ref, new Vec3(-off[0], -off[1], -off[2])) } catch (e) { lastErr = e.message; continue }
+      await new Promise(r => setTimeout(r, 600)) // 等服务器回声，太早回读会误报没落位
+      const landed = bot.blockAt(dest)
+      if (landed && landed.name !== 'air' && landed.name !== 'cave_air')
+        return '已在 ' + dest.x + ',' + dest.y + ',' + dest.z + ' 放置 ' + it.name + '（回读确认是 ' + landed.name + '）'
+      lastErr = '放出去了但没落位'
     }
-    throw new Error('目标位置周围没有可依托的方块')
+    if (!tried) throw new Error('目标位置周围没有可依托的方块')
+    const below = bot.blockAt(dest.offset(0, -1, 0))?.name || '未知'
+    const nowAt = bot.blockAt(dest)?.name || '未知'
+    throw new Error(it.name + ' 在 ' + dest.x + ',' + dest.y + ',' + dest.z + ' 没放上（' + lastErr + '）：它下面是 ' + below + '、此处现在是 ' + nowAt + '；火把/门/梯子/植物/沙子等需要支撑，先在下面或旁边补一块实心方块再放，或换个位置，别原样重试')
   },
   async interact_block(bot, a) {
     const ids = Object.values(bot.registry.blocksByName).filter(b => b.name.includes(a.block)).map(b => b.id)
