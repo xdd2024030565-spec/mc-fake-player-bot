@@ -393,6 +393,27 @@ async function waitZombieTool(bot, name) {
   await Promise.race([z.promise.catch(() => {}), new Promise(r => setTimeout(r, 3000))])
   if (bot._zombieWork === z && z.settled) bot._zombieWork = null
 }
+// 工具内停滞检测（吸收 Cymew/DeepClef DeepSeekAgent 的 stallRef：每 30s
+// 查任务描述、连续 6 次不变就提前回喂模型重规划，不等满工具超时）：
+// 本 bot 的长工具只有总超时（mine 最长 15 分钟），bot.dig/equip 等底层
+// 调用一旦挂住（服务器卡顿/方块受保护/窗口无响应），位置、背包、血量
+// 全不变也要干等到超时，长任务白烧十几分钟。mineflayer 没有任务描述，
+// 改用世界签名（方块坐标+背包总数+血量+手持物）代替：长工具每 15s 采样，
+// 连续 90s 签名不变判疑似卡住，作废世代提前报错换方法。wait/smelt/sleep
+// 本就原地等（等时间/等熔炉/睡觉）豁免；只对超时 ≥150s 的长工具启用，
+// 短工具原超时已够快。挖黑曜石等慢挖单块也远不到 90s，不误杀。
+const STALL_EXEMPT_TOOLS = new Set(['wait', 'smelt', 'sleep'])
+function toolStallSignature(bot) { // 纯函数
+  const p = bot && bot.entity && bot.entity.position
+  if (!p || !Number.isFinite(p.x)) return ''
+  let inv = 0
+  try { inv = bot.inventory.items().reduce((s, i) => s + i.count, 0) } catch {}
+  return [Math.floor(p.x), Math.floor(p.y), Math.floor(p.z), inv, Math.floor(bot.health || 0), (bot.heldItem && bot.heldItem.name) || ''].join('|')
+}
+function stallWatchEnabled(name, ms) { return ms >= 150000 && !STALL_EXEMPT_TOOLS.has(name) } // 纯函数
+function stallDue(sig, lastSig, stableSince, now, thresholdMs = 90000) { // 纯函数
+  return !!sig && sig === lastSig && stableSince > 0 && now - stableSince >= thresholdMs
+}
 async function runToolWithWatchdog(bot, name, fn, args, msOverride) {
   const ms = msOverride || toolTimeoutMs(name, args)
   await waitZombieTool(bot, name)
@@ -402,7 +423,7 @@ async function runToolWithWatchdog(bot, name, fn, args, msOverride) {
   bot._toolGen = gen
   bot._currentTool = name // 供残血紧急守卫判断当前工具是否豁免（吃/逃）
   bot._currentToolGen = gen
-  let timer
+  let timer, stallTimer
   const work = Promise.resolve().then(fn)
   const rec = { gen, name, settled: false, promise: work }
   bot._toolWork = rec
@@ -410,14 +431,31 @@ async function runToolWithWatchdog(bot, name, fn, args, msOverride) {
   try {
     return await Promise.race([
       work,
-      new Promise((_, reject) => { timer = setTimeout(() => {
-        if (bot._toolGen === gen) bot._toolGen = ++toolGen // 作废世代，僵尸循环自退
-        markZombieTool(bot)
-        cancelToolSideEffects(bot)
-        reject(new Error(name + ' 执行超时(' + Math.round(ms / 1000) + 's)已强制中断，换个方法或先确认位置再重试'))
-      }, ms) })
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          if (bot._toolGen === gen) bot._toolGen = ++toolGen // 作废世代，僵尸循环自退
+          markZombieTool(bot)
+          cancelToolSideEffects(bot)
+          reject(new Error(name + ' 执行超时(' + Math.round(ms / 1000) + 's)已强制中断，换个方法或先确认位置再重试'))
+        }, ms)
+        if (stallWatchEnabled(name, ms)) { // 工具内停滞检测（见 toolStallSignature 注释）
+          let lastSig = toolStallSignature(bot), stableSince = Date.now()
+          stallTimer = setInterval(() => {
+            if (rec.settled || bot._toolGen !== gen) return // 已结束/已被打断：不抢新工具的收尾
+            const sig = toolStallSignature(bot), now = Date.now()
+            if (sig !== lastSig) { lastSig = sig; stableSince = now; return }
+            if (stallDue(sig, lastSig, stableSince, now)) {
+              bot._toolGen = ++toolGen
+              markZombieTool(bot)
+              cancelToolSideEffects(bot)
+              reject(new Error(name + ' 疑似卡住：90 秒位置/背包/血量毫无变化（底层调用可能挂住），已提前中断不等满超时；先感知周围确认状态，换个目标或方法再试，不要原样重试'))
+            }
+          }, 15000)
+          if (stallTimer.unref) stallTimer.unref()
+        }
+      })
     ])
-  } finally { clearTimeout(timer); if (bot._currentToolGen === gen) { bot._currentTool = ''; bot._currentToolGen = 0 } }
+  } finally { clearTimeout(timer); clearInterval(stallTimer); if (bot._currentToolGen === gen) { bot._currentTool = ''; bot._currentToolGen = 0 } }
 }
 // 反射单飞互斥（吸收 mentifaber29/voxelborne src/body/context.ts 的 hand Mutex：
 // 吃/挖/放共用一只手，等待要有上限、嵌套等待不能死等）：旧自主定时器每 5 秒
