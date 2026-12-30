@@ -1096,6 +1096,14 @@ function lowHealthNavStop(startHp, hp, onGround, dist, range) { // 纯函数
     startHp > NAV_MIN_HEALTH && hp <= NAV_MIN_HEALTH && hp > 0 &&
     onGround !== false && dist > range + 1
 }
+// 有界寻路预算（吸收 cxk1923455/minecraft-ai-companion hiyori.8 的 pathfinder-budget：
+// 时间切片限不了 A* 前沿大小，searchRadius 默认 -1 无限扩展，不可达远目标在手机上
+// 撑爆堆 OOM 丢长任务）：按距离给搜索半径封顶 128、thinkTimeout 封顶 8s，
+// 近目标小半径快速失败回喂模型换路，远目标靠 partial 路径分段推进。
+function navBudget(dist) { // 纯函数
+  const d = Number.isFinite(dist) && dist >= 0 ? dist : 64
+  return { searchRadius: Math.round(Math.max(48, Math.min(128, d * 1.6 + 16))), thinkTimeout: d > 96 ? 8000 : 5000 }
+}
 async function gotoNear(bot, pos, range, opts) {
   if (agentRunning) setStatus('寻路中')
   // 进展感知寻路（吸收 MC-CIV 的 thinkTimeout + 无进展放弃）：不可达/被堵目标
@@ -1115,6 +1123,9 @@ async function gotoNear(bot, pos, range, opts) {
   if (remembered) throw new Error('这个地点约10分钟内刚寻路失败过（' + remembered.reason + '），已记住不再重复走同一条死路；换个目标，或先走到16格外的另一个方向再接近，或等几分钟再试')
   const heapRatio = heapTooHigh()
   if (heapRatio) throw new Error('手机内存压力过高（堆已用 ' + Math.round(heapRatio * 100) + '%），已停止扩展寻路防进程崩溃丢任务；先 goto 一个 16 格内的近处中转点分段走，或等一会儿再试，不要直接寻路去远目标')
+  const budget = navBudget(dist())
+  bot.pathfinder.searchRadius = budget.searchRadius
+  bot.pathfinder.thinkTimeout = budget.thinkTimeout
   for (let attempt = 0; attempt < 2; attempt++) {
     let timer
     const startNow = Date.now()
@@ -2401,7 +2412,9 @@ function start() {
     mv.maxDropDown = SAFE_DROP; mv.allowParkour = false // harness guards：不规划跳崖/跑酷路线，手机延迟下必摔
     installEdgeGuard(bot)
     bot.pathfinder.setMovements(mv)
-    bot.pathfinder.thinkTimeout = 15000 // 吸收 MC-CIV：单次算路最多想 15s，防复杂地形算路卡死长任务
+    bot.pathfinder.thinkTimeout = 5000 // 有界寻路（cxk hiyori.8）：gotoNear 按距离动态调，默认 5s
+    bot.pathfinder.searchRadius = 96 // 默认 -1 无限扩展会撑爆手机堆，封顶 96（gotoNear 内按距离 48~128）
+    bot.pathfinder.tickTimeout = 20 // 每 tick 算路至多 20ms（默认 40），给 keep-alive/物理留事件循环
     { const p = bot.entity.position; log(C.blue + '进入世界成功，坐标 (' + Math.floor(p.x) + ', ' + Math.floor(p.y) + ', ' + Math.floor(p.z) + ')' + C.reset) }
     if (pendingCommand) { const c = pendingCommand; pendingCommand = ''; setTimeout(() => bot.chat('/' + c), 1000) }
     else if (cfg.loginPassword && !handleDialog.seen) setTimeout(() => bot.chat('/login ' + cfg.loginPassword), 1500)
