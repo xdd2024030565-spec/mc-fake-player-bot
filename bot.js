@@ -402,6 +402,7 @@ function toolTimeoutMs(name, a) {
   if (name === 'smelt') return 180000
   if (name === 'mine') return Math.min(60000 + (Math.min(parseInt(a.count || '1', 10) || 1, 64)) * 40000, 900000)
   if (name === 'dig_down') return 60000 + Math.min(+a.depth || 5, 30) * 20000
+  if (name === 'explore') return 300000
   if (['goto', 'come', 'move_away', 'go_surface', 'flee', 'collect_items'].includes(name)) return 180000
   return 90000
 }
@@ -1496,6 +1497,33 @@ const tools = {
     } finally { closeWindowIfCurrent(bot, win) }
   },
   async wait(bot, a) { const sec = Math.min(+(a.seconds || 5), 120); await new Promise(r => setTimeout(r, sec * 1000)); return '已等待 ' + sec + ' 秒' },
+  // 有界探索找资源（吸收 okiexia-ui/mc-ai-agent src/skills.js explore 的边走边看）：
+  // 旧逻辑 mine 只扫 48 格、找不到就失败，模型只能原地重试或乱 goto 走丢；
+  // 现在沿六边形环走 6 段、每段 24 格（全走完回到起点附近，不走丢），
+  // 每段前后扫 48 格，找到就报坐标停下让模型 mine；单段寻路失败换下一
+  // 方向继续，不因一面墙整轮放弃；全环没找到抛错并报起点坐标，模型可
+  // 回起点、dig_down 换深度或换区域，而不是在原地重发 mine。
+  async explore(bot, a) {
+    const ids = Object.values(bot.registry.blocksByName).filter(b => b.name.includes(a.block)).map(b => b.id)
+    if (!ids.length) throw new Error('没有叫 ' + a.block + ' 的方块')
+    const gen = bot._toolGen
+    const start = bot.entity.position.clone()
+    const scan = () => bot.findBlocks({ matching: ids, maxDistance: 48, count: 1 })[0]
+    const found0 = scan()
+    if (found0) return '附近已有 ' + a.block + ' 在 ' + found0.x + ',' + found0.y + ',' + found0.z + '，直接 mine 即可，不用探索'
+    let failedLegs = 0
+    for (let leg = 0; leg < 6; leg++) {
+      if (toolCancelled(bot, gen)) throw new Error('已取消（喊停/超时/世界事件），停止探索，起点在 ' + Math.floor(start.x) + ',' + Math.floor(start.y) + ',' + Math.floor(start.z))
+      const ang = leg * Math.PI / 3
+      const p = bot.entity.position
+      if (agentRunning) setStatus('探索找 ' + a.block + ' 第' + (leg + 1) + '/6 段')
+      try { await gotoNear(bot, new Vec3(p.x + Math.cos(ang) * 24, p.y, p.z + Math.sin(ang) * 24), 3) }
+      catch (e) { if (toolCancelled(bot, gen)) throw e; failedLegs++ }
+      const found = scan()
+      if (found) return '探索第' + (leg + 1) + '段找到 ' + a.block + ' 在 ' + found.x + ',' + found.y + ',' + found.z + '（距你约 ' + Math.round(found.distanceTo(bot.entity.position)) + ' 格），现在 mine 它'
+    }
+    throw new Error('绕起点探索了一圈（6 段' + (failedLegs ? '，其中 ' + failedLegs + ' 段寻路失败' : '') + '）没找到 ' + a.block + '，起点在 ' + Math.floor(start.x) + ',' + Math.floor(start.y) + ',' + Math.floor(start.z) + '；别原地重发 mine，换深度 dig_down、换区域，或先回起点再决定')
+  },
   async move_away(bot, a) {
     const dist = +(a.distance || 16); const p = bot.entity.position
     const ang = Math.random() * Math.PI * 2
@@ -1581,7 +1609,7 @@ function systemPrompt() {
   return '你是 Minecraft 玩家 ' + cfg.username + '，主人 ' + cfg.owner + ' 的朋友兼搭档。你聪明机智、说话自然像真人，中文交流。' +
     '主人让你干活时，你持续思考并调用工具，一步步做到完成，主动汇报进展；聊天提问就自然回复。工具失败时看原因换方法重试，不要轻易放弃，也不要编造没做到的事。汇报完成前先用感知核对结果（如背包数量、位置），核对属实才算完成（Voyager 自我验证）。任务没真正完成前不许 done，say 只是说话不算完成；汇报完进展要继续下一步，直到任务完成才 reply+done。工具失败后先看原因换方法重试；实在做不到或决定停下时，必须由你自己汇报这次的结果：失败原因、做到了哪一步、建议下一步，然后才 done，禁止只回「嗯」「好的」这类短句应付，也禁止空回复。每步的[当前感知]已包含背包、位置、血量饥饿、附近玩家/生物/方块，能直接回答就直接 reply，不要调 status 工具浪费一步。' +
     '\n输出格式（Mindcraft 风格）：先用一句话说你的想法，然后另起一行写一个命令，如 !mine("pale_oak_log", 5)。字符串用双引号，数字不加引号。任务完成或纯聊天时只说话、不写命令。禁止 JSON、禁止 XML。' +
-    '\n命令: !goto(x,y,z) !come() !follow() !stop_follow() !mine(block,count) !collect_items() !craft(item,count) !equip(item) !eat() !attack_nearest() !flee() !place_block(block,x,y,z) !interact_block(block) !sleep() !open_chest_deposit(item,count) !open_chest_withdraw(item,count) !give_item(player,item,count) !tpa() !server_command(cmd) !use_item() !read_book(item) !remember(fact) !forget(keyword) !smelt(item,count) !discard(item,count) !view_chest() !wait(seconds) !move_away(distance) !dig_down(depth) !go_surface() !place_torch() !status()。block/item 用英文id如 oak_log。' +
+    '\n命令: !goto(x,y,z) !come() !follow() !stop_follow() !mine(block,count) !collect_items() !craft(item,count) !equip(item) !eat() !attack_nearest() !flee() !place_block(block,x,y,z) !interact_block(block) !sleep() !open_chest_deposit(item,count) !open_chest_withdraw(item,count) !give_item(player,item,count) !tpa() !server_command(cmd) !use_item() !read_book(item) !remember(fact) !forget(keyword) !smelt(item,count) !discard(item,count) !view_chest() !wait(seconds) !move_away(distance) !explore(block) !dig_down(depth) !go_surface() !place_torch() !status()。block/item 用英文id如 oak_log。mine 报附近没找到时先 !explore(block) 绕一圈找，找到再 mine，别原地重发 mine。' +
     '\n服务器指令表: /tpa <玩家>请求传送 /tpaccept接受 /home回家 /sethome设家 /spawn出生点 /rtp随机传送 /pure纯净模式 /purelist add <玩家> /msg <玩家> <话>。' +
     (longFacts.length ? '\n长期记忆: ' + longFacts.join('；') : '') +
     (summary ? '\n对话摘要: ' + summary : '') +
@@ -1605,7 +1633,7 @@ function parseModelOutput(raw) {
   // -1) Mindcraft 风格 !command("arg", 123)
   const cm = text.match(/!(\w+)\s*\(([^)]*)\)/)
   if (cm && tools[cm[1]]) {
-    const argNames = { goto:['x','y','z'], mine:['block','count'], craft:['item','count'], equip:['item'], place_block:['block','x','y','z'], interact_block:['block'], open_chest_deposit:['item','count'], open_chest_withdraw:['item','count'], give_item:['player','item','count'], server_command:['cmd'], read_book:['item'], say:['text'], remember:['fact'], forget:['keyword'], smelt:['item','count'], discard:['item','count'], wait:['seconds'], move_away:['distance'], dig_down:['depth'] }[cm[1]] || []
+    const argNames = { goto:['x','y','z'], mine:['block','count'], craft:['item','count'], equip:['item'], place_block:['block','x','y','z'], interact_block:['block'], open_chest_deposit:['item','count'], open_chest_withdraw:['item','count'], give_item:['player','item','count'], server_command:['cmd'], read_book:['item'], say:['text'], remember:['fact'], forget:['keyword'], smelt:['item','count'], discard:['item','count'], wait:['seconds'], move_away:['distance'], explore:['block'], dig_down:['depth'] }[cm[1]] || []
     const vals = cm[2].trim() ? cm[2].split(',').map(v => coerceArg(v.trim().replace(/^["']|["']$/g, ''))) : []
     const args = {}; argNames.forEach((n, i) => { if (vals[i] !== undefined) args[n] = vals[i] })
     const thought = text.slice(0, cm.index).trim()
@@ -1717,7 +1745,7 @@ function pingPongCycles(recent) { // recent: [{sig, gained}]，返回往返周�
 // 现在查长度 3/4 的精确重复序列：重复 2 轮警告、3 轮停下汇报。任一步有真
 // 进展（背包总量变化——放置/合成消耗也算，或挖矿/攻击成功这类必改世界的
 // 动作，CE 的 PROGRESS_ACTIONS 思路）就不算循环；全同动作交给停滞守卫。
-const PROGRESS_TOOLS = new Set(['attack_nearest', 'mine'])
+const PROGRESS_TOOLS = new Set(['attack_nearest', 'mine', 'explore'])
 function cycleRepetitions(recent) { // recent: [{sig, gained, progressed}]，返回 {len, reps}
   let best = { len: 0, reps: 0 }
   for (let len = 3; len <= 4; len++) {
@@ -1787,7 +1815,7 @@ function staleReasons(before, now) { // 纯函数：两份快照对比，返回�
 const TOOL_REQUIRED_ARGS = { // 值：[参数名, 类型]，类型 num=有限数字 str=非空字符串
   goto: [['x', 'num'], ['y', 'num'], ['z', 'num']],
   place_block: [['block', 'str'], ['x', 'num'], ['y', 'num'], ['z', 'num']],
-  mine: [['block', 'str']], interact_block: [['block', 'str']],
+  mine: [['block', 'str']], explore: [['block', 'str']], interact_block: [['block', 'str']],
   craft: [['item', 'str']], equip: [['item', 'str']], smelt: [['item', 'str']],
   discard: [['item', 'str']], read_book: [['item', 'str']],
   open_chest_deposit: [['item', 'str']], open_chest_withdraw: [['item', 'str']],
@@ -1850,7 +1878,7 @@ function recoveryHint(tool, args, result, attempt = 1) { // 纯函数：成功/�
       return '\n[恢复策略] 附近没有 ' + target + '：试深板岩变体 deepslate_' + target + '，或换个区域/深度找，别在原地重试。'
     if (target.startsWith('deepslate_') && target.endsWith('_ore'))
       return '\n[恢复策略] 附近没有 ' + target + '：试普通变体 ' + target.slice(10) + '，或换个区域/深度找，别在原地重试。'
-    return '\n[恢复策略] 目标不在附近：先换个区域或方向找（看感知确认），别在原地用同一参数重试。'
+    return '\n[恢复策略] 目标不在附近：先 explore(' + (target || '目标方块') + ') 绕一圈找（找到再 mine），或换深度/区域，别在原地用同一参数重试。'
   }
   return ''
 }
