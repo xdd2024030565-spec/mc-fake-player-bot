@@ -678,6 +678,45 @@ function repairNaNPosition(pos, vel, cache) { // 纯函数：就地修复，返�
   if (vel) for (const k of ['x', 'y', 'z']) if (!Number.isFinite(vel[k])) { vel[k] = 0; touched = true }
   return touched
 }
+// 移动包 tick_end 兼容层（吸收 yzi1b/whale-craft src/minecraft/core.mjs
+// wrapMovementTickEnd，mineflayer #4189）：新版 Paper 按 tick 限制移动包数，
+// 收到 client_tick_end 才复位计数；mineflayer 不发这个包时，长任务寻路
+// 高频发 position/look 包会被以 Invalid move player packet received 踢出，
+// 表现为长任务莫名断线。每个移动包成功发出后补一个 tick_end 空包；
+// 发包时按 client.version 实时查 minecraft-data（自动探测会异步改版本），
+// 协议 >=1.21.2 且映射表确有 tick_end 才补——未知包名在 protodef 里可能
+// 静默编码成 id=0，不能只靠 try/catch。旧版/未知版不补，无定时器，
+// 不动重连/登录逻辑；原包异常照常抛出且不补发，补包异常吞掉。
+const MOVE_PACKETS = new Set(['position', 'position_look', 'look', 'flying'])
+function tickEndSupported(mcData, version) { // 纯函数：查协议表判定
+  try {
+    const protocol = mcData.versions.pc.find(v => v.minecraftVersion === version)?.version
+    const data = mcData(protocol ?? version)
+    const minimum = mcData.versions.pc.find(v => v.minecraftVersion === '1.21.2')?.version
+    const mappings = data?.protocol?.play?.toServer?.types?.packet?.[1]?.[0]?.type?.[1]?.mappings
+    return Number.isInteger(minimum) && data?.version?.version >= minimum &&
+      Object.values(mappings ?? {}).includes('tick_end')
+  } catch { return false }
+}
+function wrapMovementTickEnd(bot) {
+  const client = bot._client
+  if (!client || typeof client.write !== 'function' || client._tickEndWrapped) return
+  client._tickEndWrapped = true
+  const origWrite = client.write.bind(client)
+  let checkedVersion, supported = false
+  client.write = (name, packet) => {
+    const result = origWrite(name, packet) // 原包失败照常抛，不补发
+    if (MOVE_PACKETS.has(name)) {
+      if (client.version !== checkedVersion) {
+        checkedVersion = client.version
+        supported = false
+        try { supported = tickEndSupported(require('minecraft-data'), checkedVersion) } catch {}
+      }
+      if (supported) { try { origWrite('tick_end', {}) } catch {} }
+    }
+    return result
+  }
+}
 function installPositionGuard(bot) {
   let cache = null, consecutiveBad = 0, gaveUp = false
   bot.on('physicsTick', () => {
@@ -2308,6 +2347,7 @@ function start() {
   trackOwnAir(bot) // 插件监听之后修正氧气，防附近生物的 air_supply 覆盖自己的
   trackDamageCause(bot) // 记录伤害来源，掉血/死亡事件带原因给模型
   installPositionGuard(bot) // 坐标 NaN 就地修复，防击退污染后长任务冻结
+  wrapMovementTickEnd(bot) // 移动包后补 tick_end，防新版服务端限流踢人
   const connectAt = Date.now()
   bot._spawnTimer = setTimeout(() => {
     if (spawnTimeoutDue(connectAt, Date.now(), !!bot.entity, bot === currentBot)) {
