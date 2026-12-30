@@ -920,6 +920,27 @@ function startLoopWatch() {
   const arm = () => { const expected = Date.now() + 500; setTimeout(() => tick(expected), 500).unref?.() }
   arm()
 }
+// 寻路停滞判定（吸收 moeru-ai/airi services/minecraft patched-goto 的
+// hasMeaningfulPathfindingProgress + ETA 超时）：旧判定只要位置抖动 >0.3 格
+// 就重置不动计时，水里漂/被顶在栅栏上小幅 shuffling 能一直骗过 8s 不动
+// 检测、只能等满 20s；反过来绕湖绕山时距离暂时不缩短，20s 又会误杀正常
+// 绕路。现在按 5s 窗口判定「有意义进展」：窗口内移动 ≥1.5 格或与目标
+// 距离缩短 ≥0.75 格才算进展（挖路豁免）；连续 10s 无有意义进展判卡住；
+// 一直在移动但距离不缩短（绕路）允许继续，但受 ETA 上限约束——无距离
+// 进展时长超过 min(90s, max(25s, 起始距离×1.2s)) 仍判卡住，防绕圈烧满
+// 工具 watchdog。纯函数便于本地 mock 测试。
+function navStagnation(state, pos, d, now, digging) {
+  if (d < state.best - 1) { state.best = d; state.lastDistProgress = now }
+  if (now - state.anchorAt >= 5000) {
+    const moved = pos && state.anchorPos ? Math.hypot(pos.x - state.anchorPos.x, pos.y - state.anchorPos.y, pos.z - state.anchorPos.z) : 0
+    const improved = state.anchorBest - state.best
+    if (moved >= 1.5 || improved >= 0.75) state.lastMeaningful = now
+    state.anchorAt = now; state.anchorPos = pos ? { x: pos.x, y: pos.y, z: pos.z } : null; state.anchorBest = state.best
+  }
+  if (digging) { state.lastMeaningful = now; state.lastDistProgress = now; return false }
+  const etaCapMs = Math.min(90000, Math.max(25000, state.startDist * 1200))
+  return (now - state.lastMeaningful > 10000) || (now - state.lastDistProgress > etaCapMs)
+}
 async function gotoNear(bot, pos, range) {
   if (agentRunning) setStatus('寻路中')
   // 进展感知寻路（吸收 MC-CIV 的 thinkTimeout + 无进展放弃）：不可达/被堵目标
@@ -940,14 +961,13 @@ async function gotoNear(bot, pos, range) {
   const heapRatio = heapTooHigh()
   if (heapRatio) throw new Error('手机内存压力过高（堆已用 ' + Math.round(heapRatio * 100) + '%），已停止扩展寻路防进程崩溃丢任务；先 goto 一个 16 格内的近处中转点分段走，或等一会儿再试，不要直接寻路去远目标')
   for (let attempt = 0; attempt < 2; attempt++) {
-    let best = dist(), lastProgress = Date.now(), timer
-    let lastPos = bot.entity ? bot.entity.position.clone() : null, lastMoved = Date.now()
+    let timer
+    const startNow = Date.now()
+    const navState = { best: dist(), startDist: dist(), lastDistProgress: startNow, lastMeaningful: startNow, anchorAt: startNow, anchorPos: bot.entity ? { x: bot.entity.position.x, y: bot.entity.position.y, z: bot.entity.position.z } : null, anchorBest: dist() }
     const stuck = new Promise((_, reject) => {
       timer = setInterval(() => {
         if (toolCancelled(bot, gen)) { clearInterval(timer); reject(new Error('CANCELLED')); return }
         const d = dist(), now = Date.now()
-        if (d < best - 1) { best = d; lastProgress = now }
-        if (bot.entity && lastPos && bot.entity.position.distanceTo(lastPos) > 0.3) { lastPos = bot.entity.position.clone(); lastMoved = now }
         if (bot._edgeStop && now - bot._edgeStop.at < 2000 && d > r + 1) { // 悬崖刹停：不等卡住计时，立刻回喂换路线
           clearInterval(timer)
           reject(new Error('EDGE:' + (Number.isFinite(bot._edgeStop.drop) ? bot._edgeStop.drop : '8+')))
@@ -965,8 +985,7 @@ async function gotoNear(bot, pos, range) {
           reject(new Error('HEAP'))
           return
         }
-        const immobile = now - lastMoved > 8000 && !bot.targetDigBlock // 原地不动8s（挖路豁免）
-        if ((now - lastProgress > 20000 || immobile) && d > r + 1) {
+        if (navStagnation(navState, bot.entity?.position, d, now, !!bot.targetDigBlock) && d > r + 1) {
           clearInterval(timer)
           try { bot.pathfinder.setGoal(null); bot.clearControlStates() } catch {}
           reject(new Error('STUCK:' + Math.round(d)))
