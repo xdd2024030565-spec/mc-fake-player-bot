@@ -271,6 +271,34 @@ function recordJournal(outcome, summary) {
   taskJournal = pushJournal(taskJournal, entry)
   saveFacts()
 }
+// 长期记忆有界化（吸收 Parth308/minecraft-ai-civilization
+// agent/decision/dynamicRules.js 的 cap eviction + reinforce：学到的规则
+// 有上限、超限淘汰最旧/最低置信、再次命中即强化续命）。适配：旧逻辑
+// longFacts 无上限、每条不限长，systemPrompt 每步全量注入——长任务里
+// 模型反复 remember，提示词越胀越贵、旧事实与新事实互相矛盾也无人清。
+// 现上限 30 条、单条 160 字；重复记同一事实（忽略空白/大小写差异）不
+// 新增而是移到最新（强化，防常用坐标被淘汰）；超限淘汰最旧并回报。
+const FACT_CAP = 30, FACT_MAX_LEN = 160
+function normalizeFact(f) { return String(f || '').replace(/\s+/g, ' ').trim().slice(0, FACT_MAX_LEN) } // 纯函数
+function sanitizeFacts(list) { // 纯函数：读盘时清洗（非字符串/空/重复去掉，留最新 cap 条）
+  const seen = new Set(), out = []
+  for (const raw of (Array.isArray(list) ? list : [])) {
+    if (typeof raw !== 'string') continue
+    const f = normalizeFact(raw); if (!f) continue
+    const k = f.toLowerCase(); if (seen.has(k)) continue
+    seen.add(k); out.push(f)
+  }
+  return out.slice(-FACT_CAP)
+}
+function addFact(list, fact) { // 纯函数：返回 {list, evicted}，重复事实强化到最新
+  const f = normalizeFact(fact)
+  if (!f) return { list, evicted: [] }
+  const k = f.toLowerCase()
+  const next = list.filter(x => x.toLowerCase() !== k).concat(f)
+  const evicted = next.length > FACT_CAP ? next.slice(0, next.length - FACT_CAP) : []
+  return { list: evicted.length ? next.slice(-FACT_CAP) : next, evicted }
+}
+longFacts = sanitizeFacts(longFacts)
 // 完成验收（吸收 mc_aiplayer 的 typed postcondition）：任务结束≠任务成功。
 // 能量化的收集/合成任务（砍20个原木、挖10个铁矿…）在开始时记背包基准，
 // 模型宣称完成时按背包实际增量验收，不够就回喂真实进度续做，最多重规划 3 次。
@@ -1319,13 +1347,16 @@ const tools = {
   },
   async say(bot, a) { const t = String(a.text || ''); log(C.blue + '[回复] ' + t + C.reset); return '已记录（过程话不发游戏，最终回复才发）' },
   async remember(bot, a) {
-    const fact = String(a.fact || '').trim()
+    const fact = normalizeFact(a.fact)
     if (!fact) throw new Error('fact 为空')
-    if (!longFacts.includes(fact)) { longFacts.push(fact); saveFacts() }
-    return '已记住: ' + fact
+    const r = addFact(longFacts, fact)
+    longFacts = r.list; saveFacts()
+    return '已记住: ' + fact + '（共 ' + longFacts.length + '/' + FACT_CAP + ' 条' +
+      (r.evicted.length ? '，已淘汰最旧的：' + r.evicted.join('；') : '') + '）'
   },
   async forget(bot, a) {
     const kw = String(a.keyword || '').trim()
+    if (!kw) throw new Error('keyword 为空，不执行遗忘（空关键词会误删全部记忆）')
     const before = longFacts.length
     longFacts = longFacts.filter(f => !f.includes(kw))
     saveFacts()
