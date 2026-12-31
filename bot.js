@@ -661,6 +661,56 @@ function respawnRetryDelay(tries) { return tries < 3 ? 3000 : 8000 } // 纯函�
 // 断开走退避重连（60s 给 Dialog 登录排队留足时间），end 只认当前连接且只处理一次。
 function spawnTimeoutDue(startedAt, now, spawned, isCurrent) { return isCurrent && !spawned && now - startedAt >= 60000 } // 纯函数
 function endEventStale(bot, cur) { return bot !== cur || !!bot._ended } // 纯函数
+// 被踢分类冷却（吸收 kaladinhonor/mcmate packages/mcp/src/kick-policy.ts 的
+// classifyKick + CATEGORY_RETRY：踢出原因先分类，限流/挂机/顶号/封禁各有
+// 最短重连间隔与滚动小时预算）：旧逻辑 kicked 只打日志、end 一律 5 秒重连
+// （spawn 还把退避重置回 5 秒），被限流踢了立刻再撞、和主人同号顶号互相
+// 踢成死循环、封禁/白名单/版本不符/密码错误也每 2 分钟硬敲一次可能加重
+// 处罚。现在按原因分类设冷却（限流2分/挂机5分/顶号·密码错·反作弊10分/
+// 封禁·白名单·版本30分），同类一小时内重复翻倍封顶30分；普通断线/服务器
+// 重启不分类，照常快速重连续跑长任务。不做永久停机：主人修好配置/下线后
+// 冷却到点自动恢复。
+let lastKickCooldown = null
+function kickReasonText(reason, depth = 0) { // 纯函数：聊天组件/JSON/NBT 形原因压成纯文本
+  if (reason == null || depth > 6) return ''
+  if (typeof reason === 'string') {
+    const t = reason.trim()
+    if ((t.startsWith('{') && t.endsWith('}')) || (t.startsWith('[') && t.endsWith(']'))) {
+      try { return kickReasonText(JSON.parse(t), depth + 1) } catch { /* 纯文本 */ }
+    }
+    return reason
+  }
+  if (Array.isArray(reason)) return reason.map(r => kickReasonText(r, depth + 1)).join('')
+  if (typeof reason === 'object') {
+    if ('type' in reason && 'value' in reason && Object.keys(reason).length <= 3) return kickReasonText(reason.value, depth + 1)
+    return [reason.translate, reason.text, reason[''], reason.with, reason.extra]
+      .map(r => kickReasonText(r, depth + 1)).join('')
+  }
+  return String(reason)
+}
+const KICK_COOLDOWN_RULES = [ // 顺序即优先级：顶号/封禁先于泛化词
+  ['duplicate', '顶号（同账号在别处登录）', 10, /another location|already[- ]?(connected|logged in|online|playing)|duplicate_login|已在其他|另一(个)?(地点|设备|客户端)|重复登录|账号已在线/i],
+  ['banned', '封禁', 30, /\bbanned\b|ip ?ban|blacklist|封禁|已被封|禁止进入|黑名单/i],
+  ['whitelist', '白名单', 30, /whitelist|white-listed|白名单/i],
+  ['version', '版本不符', 30, /outdated (client|server)|incompatible|unsupported (client|protocol|version)|版本(不符|过低|过高|不支持)|请使用.*版本/i],
+  ['auth', '登录验证失败', 10, /wrong password|incorrect password|invalid session|not authenticated|密码错误|密码不正确|登录失败|会话(已)?过期|未注册/i],
+  ['throttle', '连接限流', 2, /too (fast|quickly|soon)|throttl|too many (connections|logins|attempts)|连接太(快|频繁)|重连太快|登录太频繁|稍后再(试|连接)/i],
+  ['idle', '挂机踢出', 5, /multiplayer\.disconnect\.idling|\bidling\b|\bafk\b|挂机|长时间未活动|闲置/i],
+  ['anticheat', '反作弊/刷屏踢出', 10, /anti-?cheat|anti-?bot|flying is not enabled|disconnect\.(spam|flying)|spamming|反作弊|作弊|刷屏|飞行未开启/i],
+]
+function classifyKickCooldown(text) { // 纯函数：返回 {category,label,minDelayMs}，普通断线 null
+  const t = String(text || '').replace(/§[0-9a-fk-orx]/gi, '')
+  for (const [category, label, mins, re] of KICK_COOLDOWN_RULES) {
+    if (re.test(t)) return { category, label, minDelayMs: mins * 60000 }
+  }
+  return null
+}
+function escalateKickCooldown(prev, cls, now = Date.now()) { // 纯函数：同类一小时内重复冷却翻倍，封顶30分钟
+  if (!cls) return null
+  const repeat = prev && prev.category === cls.category && now - prev.at < 3600000
+  const delayMs = repeat ? Math.min(Math.max(prev.delayMs * 2, cls.minDelayMs), 30 * 60000) : cls.minDelayMs
+  return { category: cls.category, label: cls.label, at: now, delayMs }
+}
 // 工具派发前连接预检（吸收 yuniko-software/minecraft-mcp-server
 // src/tool-factory.ts + bot-connection.ts checkConnectionAndReconnect：
 // 每个工具执行前先查连接状态，断了就不派发）：旧逻辑只在 end 事件里
@@ -2660,7 +2710,12 @@ function start() {
     startRespawnWatchdog(bot)
   })
   bot.on('spawn', () => { confirmRespawn(bot); if (inventoryStale && invFingerprint(bot) !== inventoryStale.fp) inventoryStale = null; else markInventoryStale(bot, '刚重生/重连，背包待同步') }) // 复活确认+新鲜度门（指纹已变=同步已到，不再标记）
-  bot.on('kicked', (r) => log('被踢:', r))
+  bot.on('kicked', (r) => {
+    const text = kickReasonText(r).replace(/§[0-9a-fk-orx]/gi, '').trim()
+    const cd = escalateKickCooldown(lastKickCooldown, classifyKickCooldown(text))
+    if (cd) { lastKickCooldown = cd; bot._kickCooldownMs = cd.delayMs; log('被踢（' + cd.label + '）:', text.slice(0, 200) || r, '— 冷却 ' + Math.round(cd.delayMs / 60000) + ' 分钟再重连，防硬撞加重') }
+    else log('被踢:', text.slice(0, 200) || r)
+  })
   bot.on('error', (e) => log('错误:', e.message))
   bot.on('end', (reason) => {
     clearTimeout(bot._spawnTimer)
@@ -2673,8 +2728,9 @@ function start() {
       try { bot.pathfinder.setGoal(null); bot.clearControlStates() } catch {}
       log('[自主] 断线打断任务，已存检查点，重连后自动继续：' + currentTask)
     }
-    log('断开(' + reason + ')，' + reconnectDelay / 1000 + 's 后重连')
-    setTimeout(start, reconnectDelay)
+    const delay = Math.max(reconnectDelay, bot._kickCooldownMs || 0) // 被踢分类冷却优先于普通退避
+    log('断开(' + reason + ')，' + (delay >= 60000 ? Math.round(delay / 60000) + ' 分钟' : delay / 1000 + 's') + ' 后重连')
+    setTimeout(start, delay)
     reconnectDelay = Math.min(reconnectDelay * 2, 120000) // 退避上限2分钟
   })
 }
