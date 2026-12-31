@@ -491,9 +491,36 @@ function closeWindowIfCurrent(bot, w) {
   try { if (bot.closeWindow) bot.closeWindow(w); else if (w.close) w.close(); return true } catch { return false }
 }
 function closeCurrentWindow(bot) { return closeWindowIfCurrent(bot, bot && bot.currentWindow) }
-function cancelToolSideEffects(bot) { // 取消的统一收尾：停寻路/控制/挖掘 + 关残留窗口
+// 停步刹车（吸收 JesseRWeigel/minecraft-agent-swarm src/bot/brake.ts）：
+// clearControlStates 只松手，不消动量——疾跑寻路被喊停/超时/卡住中止时，
+// 残余速度还能滑出一整格，站在崖边/岩浆边就这么滑下去（他们的坠落记录
+// 证实无按键、无寻路时仍以疾跑速度滑过一格）。潜行在地面时物理会把
+// 「脚下无方块」的步子钳为零，所以停步后按住潜行等速度衰减到阈值下
+// 再松开；潜行本身不会移动 bot。已静止/空中/水中不刹（水中潜行会下沉）；
+// 上限 12 tick 防冰面/被推时无限按住；新寻路目标出现立刻让路松开，
+// 世代号防旧刹车松掉新刹车的潜行；每 tick 带 100ms 超时防断线时挂死。
+const BRAKE_STOPPED_SPEED = 0.03, BRAKE_MAX_TICKS = 12
+function horizontalSpeed(bot) { const v = bot && bot.entity && bot.entity.velocity; return v ? Math.hypot(v.x || 0, v.z || 0) : 0 }
+async function brakeToStop(bot, maxTicks = BRAKE_MAX_TICKS) {
+  if (!bot || !bot.entity || !bot.entity.onGround || horizontalSpeed(bot) <= BRAKE_STOPPED_SPEED) return 0
+  try { if (bot.blockAt(bot.entity.position)?.name === 'water') return 0 } catch {}
+  const gen = (bot._brakeGen = (bot._brakeGen || 0) + 1)
+  try { bot.clearControlStates(); bot.setControlState('sneak', true) } catch { return 0 }
+  let ticks = 0
+  try {
+    while (ticks < maxTicks && horizontalSpeed(bot) > BRAKE_STOPPED_SPEED) {
+      if (bot._brakeGen !== gen || (bot.pathfinder && bot.pathfinder.goal)) break // 新刹车/新寻路接管，让路
+      await Promise.race([Promise.resolve(bot.waitForTicks(1)).catch(() => {}), new Promise(r => setTimeout(r, 100))])
+      ticks++
+    }
+  } finally { if (bot._brakeGen === gen) { try { bot.setControlState('sneak', false) } catch {} } }
+  return ticks
+}
+function startBrake(bot) { brakeToStop(bot).catch(() => {}) } // 同步收尾路径用：不阻塞，潜行钳制即时生效
+function cancelToolSideEffects(bot) { // 取消的统一收尾：停寻路/控制/挖掘 + 关残留窗口 + 刹车消动量
   try { bot.pathfinder.setGoal(null); bot.clearControlStates(); bot.stopDigging() } catch {}
   closeCurrentWindow(bot)
+  startBrake(bot)
 }
 // 僵尸工具隔离（吸收 Tomorins/MinecraftBot src/skills/runtime.ts 的资源锁：
 // 锁在技能真正结束的 finally 才释放、高优先级才可抢占）：旧 watchdog 超时
@@ -1303,25 +1330,25 @@ async function gotoNear(bot, pos, range, opts) {
         }
         if (bot._lagStop) { // 事件循环刚堵死过：中止寻路让出循环，防 keep-alive 超时被踢丢长任务
           clearInterval(timer)
-          try { bot.pathfinder.setGoal(null); bot.clearControlStates() } catch {}
+          try { bot.pathfinder.setGoal(null); bot.clearControlStates() } catch {}; startBrake(bot)
           reject(new Error('LAG:' + (bot._lagStop.lagMs / 1000).toFixed(1)))
           return
         }
         if (!(opts && opts.allowLowHealth) && lowHealthNavStop(startHp, bot.health, bot.entity && bot.entity.onGround, d, r)) {
           clearInterval(timer)
-          try { bot.pathfinder.setGoal(null); bot.clearControlStates() } catch {}
+          try { bot.pathfinder.setGoal(null); bot.clearControlStates() } catch {}; startBrake(bot)
           reject(new Error('LOWHP:' + Math.round(bot.health)))
           return
         }
         if (heapTooHigh()) { // 寻路中堆爆涨：中止扩展，保进程
           clearInterval(timer)
-          try { bot.pathfinder.setGoal(null); bot.clearControlStates() } catch {}
+          try { bot.pathfinder.setGoal(null); bot.clearControlStates() } catch {}; startBrake(bot)
           reject(new Error('HEAP'))
           return
         }
         if (navStagnation(navState, bot.entity?.position, d, now, !!bot.targetDigBlock) && d > r + 1) {
           clearInterval(timer)
-          try { bot.pathfinder.setGoal(null); bot.clearControlStates() } catch {}
+          try { bot.pathfinder.setGoal(null); bot.clearControlStates() } catch {}; startBrake(bot)
           reject(new Error('STUCK:' + Math.round(d)))
         }
       }, 1000)
@@ -1415,7 +1442,7 @@ const tools = {
     if (!t) throw new Error('看不见主人，无法跟随')
     bot.pathfinder.setGoal(new goals.GoalFollow(t, 2), true); return '开始跟随主人'
   },
-  async stop_follow(bot) { bot.pathfinder.setGoal(null); bot.clearControlStates(); return '已停止移动/跟随' },
+  async stop_follow(bot) { bot.pathfinder.setGoal(null); bot.clearControlStates(); await brakeToStop(bot); return '已停止移动/跟随' },
   async mine(bot, a) {
     const count = Math.min(parseInt(a.count || '1', 10) || 1, 64)
     const ids = Object.values(bot.registry.blocksByName).filter(b => b.name.includes(a.block)).map(b => b.id)
