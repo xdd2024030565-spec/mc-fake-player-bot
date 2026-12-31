@@ -539,20 +539,27 @@ async function waitZombieTool(bot, name) {
 // 工具内停滞检测（吸收 Cymew/DeepClef DeepSeekAgent 的 stallRef：每 30s
 // 查任务描述、连续 6 次不变就提前回喂模型重规划，不等满工具超时）：
 // 本 bot 的长工具只有总超时（mine 最长 15 分钟），bot.dig/equip 等底层
-// 调用一旦挂住（服务器卡顿/方块受保护/窗口无响应），位置、背包、血量
+// 调用一旦挂住（服务器卡顿/方块受保护/窗口无响应），位置、背包
 // 全不变也要干等到超时，长任务白烧十几分钟。mineflayer 没有任务描述，
-// 改用世界签名（方块坐标+背包总数+血量+手持物）代替：长工具每 15s 采样，
+// 改用世界签名（方块坐标+背包总数+手持物+维度）代替：长工具每 15s 采样，
 // 连续 90s 签名不变判疑似卡住，作废世代提前报错换方法。wait/smelt/sleep
 // 本就原地等（等时间/等熔炉/睡觉）豁免；只对超时 ≥150s 的长工具启用，
 // 短工具原超时已够快。挖黑曜石等慢挖单块也远不到 90s，不误杀。
+// 签名不含血量/饥饿（吸收 qWaitCrypto/MineBot minebot/brain/progress.py
+// material_progress_evidence：只认实际效果，伤害和时钟不算进展）：旧签名
+// 带血量，卡在岩浆/被怪围殴/自然回血时血量一直变，90s 停滞检测被反复
+// 重置、进展租约被反复续租，挂住的长工具要拖到硬上限（最长 15 分钟）
+// 才中断，期间还在掉血。维度入签名：传送换维度是真进展，不误判停滞。
 const STALL_EXEMPT_TOOLS = new Set(['wait', 'smelt', 'sleep'])
+// progress-sig-begin
 function toolStallSignature(bot) { // 纯函数
   const p = bot && bot.entity && bot.entity.position
   if (!p || !Number.isFinite(p.x)) return ''
   let inv = 0
   try { inv = bot.inventory.items().reduce((s, i) => s + i.count, 0) } catch {}
-  return [Math.floor(p.x), Math.floor(p.y), Math.floor(p.z), inv, Math.floor(bot.health || 0), (bot.heldItem && bot.heldItem.name) || ''].join('|')
+  return [Math.floor(p.x), Math.floor(p.y), Math.floor(p.z), inv, (bot.heldItem && bot.heldItem.name) || '', String((bot.game && bot.game.dimension) || '')].join('|')
 }
+// progress-sig-end
 function stallWatchEnabled(name, ms) { return ms >= 150000 && !STALL_EXEMPT_TOOLS.has(name) } // 纯函数
 function stallDue(sig, lastSig, stableSince, now, thresholdMs = 90000) { // 纯函数
   return !!sig && sig === lastSig && stableSince > 0 && now - stableSince >= thresholdMs
@@ -562,7 +569,7 @@ function stallDue(sig, lastSig, stableSince, now, thresholdMs = 90000) { // 纯�
 // watchdog 是固定总时长，goto/collect_items 180s、explore 300s 到点就
 // 硬杀——绕湖绕山健康赶路 3 分钟还没到也被当超时打断，长任务反复从头
 // 走。现在移动类长工具改租约制：初始租约=原超时，世界签名（位置/背包/
-// 血量/手持）每 10s 采样有变化就续租 60s，硬上限为原超时 4 倍封顶
+// 手持/维度，不含血量，见 toolStallSignature）每 10s 采样有变化就续租 60s，硬上限为原超时 4 倍封顶
 // 15 分钟；无进展不续租，到期照常中断（90s 停滞检测仍先行）。mine 已按
 // 数量缩放超时、smelt/wait 是原地等待，都不套租约。
 // lease-begin
@@ -621,7 +628,7 @@ async function runToolWithWatchdog(bot, name, fn, args, msOverride) {
               bot._toolGen = ++toolGen
               markZombieTool(bot)
               cancelToolSideEffects(bot)
-              reject(new Error(name + ' 疑似卡住：90 秒位置/背包/血量毫无变化（底层调用可能挂住），已提前中断不等满超时；先感知周围确认状态，换个目标或方法再试，不要原样重试'))
+              reject(new Error(name + ' 疑似卡住：90 秒位置/背包毫无变化（底层调用可能挂住），已提前中断不等满超时；先感知周围确认状态，换个目标或方法再试，不要原样重试'))
             }
           }, 15000)
           if (stallTimer.unref) stallTimer.unref()
@@ -2255,7 +2262,7 @@ async function agentLoop(bot, from, text) {
     let pollStreak = 0 // 连续轮询（status/wait/say）步数，见 isPollingTool
     let unverifiedKey = '', unverifiedStreak = 0 // 同获取工具同目标连着未验证次数，见 unverifiedAcquire
     let episodeRefusals = 0 // 连续被失败记忆拒绝次数，模型不改招就停下汇报防空转
-    const stateFp = () => { try { const p = bot.entity.position; const inv = bot.inventory.items().map(i => i.name + ':' + i.count).sort().join(','); return [p.x.toFixed(0), p.y.toFixed(0), p.z.toFixed(0), Math.round(bot.health || 0), Math.round(bot.food || 0), inv].join('|') } catch { return '' } }
+    const stateFp = () => { try { const p = bot.entity.position; const inv = bot.inventory.items().map(i => i.name + ':' + i.count).sort().join(','); return [p.x.toFixed(0), p.y.toFixed(0), p.z.toFixed(0), String((bot.game && bot.game.dimension) || ''), inv].join('|') } catch { return '' } } // 不含血量/饥饿：挨打回血不算进展（见 toolStallSignature），否则原地重复动作时停滞计数被血量变化反复清零
     if (taskLike && !text.startsWith('[续跑]')) saveCheckpoint('任务开始')
     for (let step = 0; ; step++) { // 无轮数限制，做到完成或主人喊停
       if (token !== taskToken) { log('[AI] 任务被中断'); setStatus(''); return }
@@ -2434,10 +2441,12 @@ async function agentLoop(bot, from, text) {
       if (recentExec.length > 16) recentExec.splice(0, recentExec.length - 16)
       const ppCycles = eventInterrupted || polling ? 0 : pingPongCycles(recentExec)
       const cyc = eventInterrupted || polling ? { len: 0, reps: 0 } : cycleRepetitions(recentExec)
-      // 停滞守卫：成功但世界状态（位置/血量/背包）没变地重复同一动作，同样是死循环（如反复 goto 同一点、collect 无掉落）；轮询工具豁免（见 isPollingTool）
+      // 停滞守卫：成功但世界状态（位置/背包/维度）没变地重复同一动作，同样是死循环（如反复 goto 同一点、collect 无掉落）；轮询工具豁免（见 isPollingTool）；
+      // attack_nearest 也豁免：原地打怪本就不改位置背包，血量已不入指纹，不豁免会把正常连打 5 只怪误判原地打转停任务（怪打不死有连败/错误签名守卫兜底）
       const stallKey = sig + '@' + stateFp()
-      const stallCount = eventInterrupted || polling ? 0 : (stallSeen.get(stallKey) || 0) + 1
-      if (!eventInterrupted && !polling) stallSeen.set(stallKey, stallCount)
+      const stallExempt = polling || out.tool === 'attack_nearest'
+      const stallCount = eventInterrupted || stallExempt ? 0 : (stallSeen.get(stallKey) || 0) + 1
+      if (!eventInterrupted && !stallExempt) stallSeen.set(stallKey, stallCount)
       if (stallSeen.size > 200) stallSeen.clear()
       // 压力取各守卫最严重者（真成功且状态有变化时自然降回低温）；下一步思考据此升温换思路
       loopPressure = eventInterrupted ? loopPressure : Math.max(failStreak, coarseFail - 1, errSigStreak, stallCount - 1, ppCycles >= 2 ? 3 : 0, cyc.reps >= 2 ? 3 : 0)
