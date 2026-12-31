@@ -1967,7 +1967,8 @@ function systemPrompt() {
     '\n服务器指令表: /tpa <玩家>请求传送 /tpaccept接受 /home回家 /sethome设家 /spawn出生点 /rtp随机传送 /pure纯净模式 /purelist add <玩家> /msg <玩家> <话>。' +
     (longFacts.length ? '\n长期记忆: ' + longFacts.join('；') : '') +
     (summary ? '\n对话摘要: ' + summary : '') +
-    (taskJournal.length ? '\n最近任务记录（新任务先看：失败/卡住过的不要原样重蹈，先换方法或补前置）：\n- ' + recentJournalText(taskJournal) : '')
+    (taskJournal.length ? '\n最近任务记录（新任务先看：失败/卡住过的不要原样重蹈，先换方法或补前置）：\n- ' + recentJournalText(taskJournal) : '') +
+    setbackText()
 }
 
 // ---- 模型输出解析：JSON 优先，兼容 XML invoke 串格式，命令残片不外发 ----
@@ -2306,12 +2307,46 @@ function recordEpisodeOutcome(tool, args, ok, ctx, msg, now = Date.now()) {
   episodeFails.set(key, { count: sameCtx ? prev.count + 1 : 1, ...ctx, expiresAt: now + EPISODE_FAIL_TTL_MS, msg: String(msg || '').slice(0, 100) })
 }
 
+// 失败尝试账本（吸收 conlanmayberry/MC-Civ-Sim src/agent/setbacks.ts）：
+// episodeFails 只在同情境失败>=2 后派发前拒绝，模型事先看不见；且历史只带
+// 最近 30 条、压缩后早期失败就滚出上下文，模型会隔几步把同一招原样再试
+// （原项目实测同一放置被拒 110 次）。现在每次真失败按「工具+排序参数」
+// 精确记账（参数顺序不同算同一次、成功即删），最多留 6 条、12 个工具步
+// 后过期（世界会变，不永久劝退），每步 systemPrompt 按失败次数降序带上，
+// 让模型决策前就看见自己试过什么、为什么失败。新任务清账、续跑保留。
+const SETBACK_TTL_STEPS = 12, SETBACK_CAP = 6
+const setbacks = new Map() // key -> {what, why, step, count}
+let setbackStep = 0
+function attemptKey(tool, args) { // 纯函数：参数排序，顺序不影响身份
+  const a = (args && typeof args === 'object') ? args : {}
+  const parts = Object.keys(a).sort().filter(k => a[k] !== null && a[k] !== undefined)
+    .map(k => k + '=' + String(a[k]).slice(0, 40))
+  return tool + '(' + parts.join(',') + ')'
+}
+function recordSetback(tool, args, ok, why) {
+  setbackStep++
+  const key = attemptKey(tool, args)
+  if (ok) { setbacks.delete(key); return }
+  const prev = setbacks.get(key)
+  setbacks.delete(key) // 重新插入使 Map 头部是最旧的，便于淘汰
+  setbacks.set(key, { what: key, why: String(why || '').replace(/^失败:\s*/, '').slice(0, 80), step: setbackStep, count: (prev ? prev.count : 0) + 1 })
+  for (const [k, v] of setbacks) if (setbackStep - v.step > SETBACK_TTL_STEPS) setbacks.delete(k)
+  while (setbacks.size > SETBACK_CAP) setbacks.delete(setbacks.keys().next().value)
+}
+function setbackText() { // 纯渲染：过期不显示，次数多的排前面
+  const live = [...setbacks.values()].filter(v => setbackStep - v.step <= SETBACK_TTL_STEPS)
+    .sort((a, b) => b.count - a.count || b.step - a.step)
+  if (!live.length) return ''
+  return '\n你已经试过这些且没成功（原样再试只会同样失败，要么具体改变条件，要么换别的做）：\n- ' +
+    live.map(v => v.what + '：' + v.why + (v.count > 1 ? '（已失败 ' + v.count + ' 次）' : '')).join('\n- ')
+}
+
 async function agentLoop(bot, from, text) {
   if (!cfg.aiKey || !cfg.aiBase) { sayChat(bot, '没配 AI，只能用 !goto !come !follow !mine !stop !status'); return }
   const token = taskToken
   agentRunning = true
   const taskLike = /续跑|去|来|挖|砍|做|点|开|关|发|送|给|找|打|吃|睡|放|建|合成|收集|杀|tp|传送|跟|停|查|报告|设置|使用|记住|忘掉/.test(text)
-  if (!text.startsWith('[续跑]')) { if (taskLike) { currentTask = text; selfResumeCount = 0; aiResumeCount = 0; taskCheckpoint = null; episodeFails.clear() } } // 新任务清失败记忆，续跑保留（见 EpisodeMemory）
+  if (!text.startsWith('[续跑]')) { if (taskLike) { currentTask = text; selfResumeCount = 0; aiResumeCount = 0; taskCheckpoint = null; episodeFails.clear(); setbacks.clear() } } // 新任务清失败记忆，续跑保留（见 EpisodeMemory/setbacks）
   else if (!currentTask && taskCheckpoint) currentTask = taskCheckpoint.task
   history.push({ role: 'user', content: from + ' 说：' + text })
   try {
@@ -2493,6 +2528,7 @@ async function agentLoop(bot, from, text) {
       if (unverifiedNote) log('[系统] 未验证成功（第' + unverifiedStreak + '次）：' + unverifiedNote)
       if (!eventInterrupted && !STALE_EXEMPT.has(out.tool) && !isPollingTool(out.tool)) {
         recordEpisodeOutcome(out.tool, out.args, !result.startsWith('失败:') && !unverifiedNote, episodeContext(bot), unverifiedNote || result)
+        recordSetback(out.tool, out.args, !result.startsWith('失败:') && !unverifiedNote, unverifiedNote || result)
         episodeRefusals = 0 // 真执行了一步，拒绝计数清零
       }
       lastToolFailed = result.startsWith('失败:') && !eventInterrupted
