@@ -10,13 +10,15 @@ function nextReply (messages) {
   const last = messages.filter(m => m.role === 'user').pop()
   const lastText = last ? String(last.content || '') : ''
   console.log('[mock-ai] step', step, 'last user tail:', lastText.slice(-160).replace(/\n/g, ' '))
+  const logMatch = lastText.match(/([a-z]+_log)x\d+/)
+  const logType = logMatch ? logMatch[1] : 'oak_log'
   if (/没找到|not found|附近没有/i.test(lastText) && !explored) {
     explored = true
-    return '附近没原木，先绕一圈找找。\n!explore("oak_log")'
+    return '附近没原木，先绕一圈找找。\n!explore("' + logType + '")'
   }
   const plan = [
     '好，我先看看现在在哪、背包里有什么。\n!status()',
-    '去砍3个原木。\n!mine("oak_log", 3)',
+    '去砍3个原木。\n!mine("' + logType + '", 3)',
     '原木到手，合成木板。\n!craft("oak_planks", 2)',
     '把掉落物捡干净。\n!collect_items()',
     '搞定了：原木砍了、木板合了、掉落物也捡了，你看背包验收。'
