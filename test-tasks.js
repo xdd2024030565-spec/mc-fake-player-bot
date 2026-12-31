@@ -82,9 +82,11 @@ async function main () {
   state('SPAWN')
   console.log('version', bot.version, 'loginSent', loginSent)
 
-  // RTP to wilderness
+  // RTP to wilderness (skip if already far from spawn lobby)
   const beforeRtp = bot.entity.position.clone()
-  bot.chat('/rtp')
+  const distSpawn = Math.hypot(beforeRtp.x - 90, beforeRtp.z + 69)
+  if (distSpawn > 200) console.log('already in wilderness, skip rtp, distSpawn=' + distSpawn.toFixed(0))
+  else bot.chat('/rtp')
   for (let i = 0; i < 15 && bot.entity.position.distanceTo(beforeRtp) < 10; i++) await sleep(1000)
   await sleep(3000)
   const moved = bot.entity.position.distanceTo(beforeRtp)
