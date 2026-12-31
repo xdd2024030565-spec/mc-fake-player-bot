@@ -1345,6 +1345,48 @@ function navBudget(dist) { // 纯函数
   const d = Number.isFinite(dist) && dist >= 0 ? dist : 64
   return { searchRadius: Math.round(Math.max(48, Math.min(128, d * 1.6 + 16))), thinkTimeout: d > 96 ? 8000 : 5000 }
 }
+// 卡住微脱困（吸收 Syrthax/Embark-Ai mc-server/bot/locomotionRecovery.js 的
+// runEscapeSequence：寻路层之下用短时按键爆发脱困，jump→strafe→reverse 逐级
+// 升级，不用 pathfinder）：旧逻辑首次卡住只是原地重规划，卡在门框/栅栏/台阶
+// 边时新路径仍从同一物理死点出发、常二次卡住整步报废。现在首次 STUCK 先做
+// 微脱困再重规划；适配改进：每步后量实际位移、脱开 ≥1.2 格立刻停（Embark
+// 盲跑全套约 3.5s），低血/液体中/悬崖刹停刚触发时不乱动，喊停即中断。
+function escapeShouldRun(onGround, hp, feetName, edgeStopAt, now = Date.now()) { // 纯函数
+  if (!onGround || !(hp > NAV_MIN_HEALTH)) return false
+  if (/water|lava/.test(feetName || '')) return false
+  if (edgeStopAt && now - edgeStopAt < 3000) return false // 刚因悬崖刹停，别再往外冲
+  return true
+}
+function escapeDisplaced(start, pos) { // 纯函数：水平位移，垂直不算（跳起不算脱困）
+  if (!start || !pos) return 0
+  return Math.hypot(pos.x - start.x, pos.z - start.z)
+}
+const ESCAPE_BURSTS = [ // [按键, 毫秒]，顺序同 Embark 升级梯
+  [{ forward: true, jump: true, sprint: true }, 450],
+  [{ left: true, jump: true }, 400],
+  [{ right: true, jump: true }, 800], // 右移双倍：先抵消左移再探右侧
+  [{ back: true, jump: true }, 500],
+]
+async function microEscape(bot, gen) {
+  const e = bot.entity
+  if (!e) return 0
+  let feet = ''
+  try { feet = bot.blockAt(e.position)?.name || '' } catch {}
+  if (!escapeShouldRun(e.onGround, bot.health, feet, bot._edgeStop?.at)) return 0
+  const start = { x: e.position.x, z: e.position.z }
+  try {
+    for (const [controls, ms] of ESCAPE_BURSTS) {
+      if (toolCancelled(bot, gen)) break
+      if (bot._edgeStop && Date.now() - bot._edgeStop.at < 1000) break // 脱困中触发悬崖刹停：停
+      for (const [k, v] of Object.entries(controls)) { try { bot.setControlState(k, v) } catch {} }
+      await new Promise(res => setTimeout(res, ms))
+      try { bot.clearControlStates() } catch {}
+      if (escapeDisplaced(start, bot.entity?.position) >= 1.2) break // 已脱开，不再乱走
+      await new Promise(res => setTimeout(res, 120))
+    }
+  } finally { try { bot.clearControlStates() } catch {} }
+  return escapeDisplaced(start, bot.entity?.position)
+}
 async function gotoNear(bot, pos, range, opts) {
   if (agentRunning) setStatus('寻路中')
   // 进展感知寻路（吸收 MC-CIV 的 thinkTimeout + 无进展放弃）：不可达/被堵目标
@@ -1427,6 +1469,11 @@ async function gotoNear(bot, pos, range, opts) {
         ? '前方是悬崖（落差约 ' + e.message.slice(5) + ' 格）已刹停防摔，换条路线绕过去或换个目标，不要朝这个方向硬走'
         : '寻路无进展已放弃：重规划后仍卡住（还差约 ' + e.message.slice(6) + ' 格），目标可能不可达或被堵；换个目标、走近一点再试，或先感知周围找路'
           + (stalls < 0 ? '。注意：你已在5分钟内寻路卡住 ' + (-stalls) + ' 次，这不是单个目标的问题，你多半被困在坑/墙角里了：立刻先脱困——感知周围，跳跃上台阶、挖开挡路的身边方块、或朝开阔方向走出16格外，脱困成功前禁止再朝任何远目标寻路' : '')) }
+      if (!edge) { // 首次卡住先微脱困再重规划（悬崖刹停不脱困，防往外冲）
+        const moved = await microEscape(bot, gen).catch(() => 0)
+        if (token !== taskToken || toolCancelled(bot, gen)) throw new Error('已取消（喊停/超时/世界事件），停止寻路')
+        if (moved >= 1.2) log('[寻路] 卡住微脱困成功（挪开约 ' + moved.toFixed(1) + ' 格），重新寻路')
+      }
       bot._edgeStop = null
       log(edge ? '[寻路] 悬崖刹停，自动绕行重规划一次' : '[寻路] 卡住，自动重新寻路一次')
     } finally { clearInterval(timer) }
