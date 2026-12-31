@@ -1063,11 +1063,32 @@ async function waitForRespawn(bot, token) { // 死着就等复活确认，最多
   }
   return bot.health > 0
 }
+// 上下文压缩守卫（吸收 MagicGrapix/MinecraftLLM src/agent/ContextCompactor.ts
+// + BoundedSummary.ts：按目标预算选切点、受保护的最近上下文超预算就不丢
+// 历史、压缩没腾够空间不提交、失败保留原文）。旧实现按条数砍一半：最近
+// 几条工具结果很大时砍完仍超限，下一步又压缩，长任务每步多烧一次 AI 调用
+// 且摘要反复 churn 丢细节；压缩失败/返回空摘要时还无条件丢掉旧历史，
+// 任务进展直接没了。现在：按字符选切点使保留部分+摘要<=目标，保底留最近
+// 6 条；保底部分本身超目标则本轮不压（提示词本就只取最近 30 条，不会爆）；
+// 失败/空摘要保留全部历史，60 秒后再试，不每步重试烧 API。
+function compactionCut(lengths, summaryLen, limit = 12000, target = 6000, keepRecent = 6) { // 纯函数：返回要压缩掉的条数，0=不压
+  const total = lengths.reduce((n, x) => n + x, 0) + summaryLen
+  if (total <= limit || lengths.length <= keepRecent) return 0
+  let remaining = total
+  for (let cut = 1; cut <= lengths.length - keepRecent; cut++) {
+    remaining -= lengths[cut - 1]
+    if (remaining <= target) return cut
+  }
+  return 0 // 最近 keepRecent 条本身就超目标：压了也腾不够，不 churn
+}
+let compressRetryAt = 0, compressing = false
 async function compressIfNeeded() {
-  const total = history.reduce((n, m) => n + m.content.length, 0) + summary.length
-  if (total <= 12000 || history.length < 4) return
-  const half = Math.floor(history.length / 2)
-  const old = history.slice(0, half)
+  if (compressing || Date.now() < compressRetryAt) return
+  if (history.length > 600) history = history.slice(-300) // 极端兜底防手机内存涨；提示词只取最近 30 条，不影响决策
+  const cut = compactionCut(history.map(m => (m.content || '').length), summary.length)
+  if (!cut) return
+  const old = history.slice(0, cut)
+  compressing = true
   try {
     await modelReady
     const text = old.map(m => m.role + ': ' + m.content).join('\n')
@@ -1075,13 +1096,14 @@ async function compressIfNeeded() {
       { role: 'system', content: '把下面的 Minecraft 假人与主人的对话压缩成简短中文摘要，保留：任务进展、主人交代的事、重要地点坐标、约定。不要编造。' },
       { role: 'user', content: (summary ? '已有摘要：' + summary + '\n新对话：\n' : '') + text }
     ], 500)
-    if (s.trim()) summary = s.trim()
-    history = history.slice(half)
+    if (!s.trim()) { compressRetryAt = Date.now() + 60000; log('[记忆] 压缩返回空摘要，保留全部历史，60s 后再试'); return }
+    summary = s.trim()
+    history = history.slice(cut) // 压缩期间新推入的条目在 cut 之后，不会被误删
     log('[记忆] 已压缩上下文，摘要 ' + summary.length + ' 字，保留最近 ' + history.length + ' 条')
   } catch (e) {
-    history = history.slice(half) // 压缩失败就直接丢旧的，防爆上下文
-    log('[记忆] 压缩失败已截断旧历史:', e.message)
-  }
+    compressRetryAt = Date.now() + 60000 // 失败保留原文（提示词只取最近 30 条），不丢任务进展
+    log('[记忆] 压缩失败，保留全部历史，60s 后再试:', e.message)
+  } finally { compressing = false }
 }
 
 // ---- Dialog 登录对话框处理（1.21.6+ 官方对话框，AuthMeUI 类插件）----
