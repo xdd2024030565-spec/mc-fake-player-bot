@@ -1430,6 +1430,21 @@ function findBookData(node, depth, acc) { // 递归找带 pages 的对象（兼�
   return acc
 }
 const CMD_WHITELIST = ['tpa', 'tpaccept', 'tpdeny', 'home', 'sethome', 'delhome', 'spawn', 'rtp', 'pure', 'purelist', 'msg', 'warp', 'back', 'kit']
+// 送达计数（见 give_item）：只认接收人本人捡到的同名物品，别人捡/自己
+// 捡回都不算送达；getDroppedItem 缺失或抛错时忽略该事件不崩。
+function makeCollectCounter(who, itemName, state) {
+  return (collector, itemEntity) => {
+    try {
+      if (!collector || collector.username !== who) return
+      const d = itemEntity && itemEntity.getDroppedItem ? itemEntity.getDroppedItem() : null
+      if (d && d.name === itemName) state.given += d.count || 1
+    } catch {}
+  }
+}
+function deliveryVerdict(given, want) { // 纯函数
+  if (given >= want && want > 0) return 'full'
+  return given > 0 ? 'partial' : 'none'
+}
 const tools = {
   async goto(bot, a) { await gotoNear(bot, new Vec3(+a.x, +a.y, +a.z), 1); const p = bot.entity.position; return '已到达 ' + Math.round(p.x) + ',' + Math.round(p.y) + ',' + Math.round(p.z) },
   async come(bot, a) {
@@ -1596,14 +1611,44 @@ const tools = {
   },
   async open_chest_deposit(bot, a) { return chestMove(bot, a, true) },
   async open_chest_withdraw(bot, a) { return chestMove(bot, a, false) },
+  // 送达验收（吸收 xatuke/herobrine src/actions.mjs handOver）：旧逻辑丢出
+  // 即报「已给」，看不到人也照丢、对方没捡到/被别人捡走/掉坑里都算成功，
+  // 长任务按假送达收工。现在：看不到接收人或走不到 4 格内不丢（防丢进
+  // 虚空）；丢前 lookAt 对方；只认 playerCollect 里接收人本人捡到的同名
+  // 物品计数，等最多 8 秒（拾取有延迟）；全额确认才报送达，部分确认报
+  // 还差多少，零确认抛错且明说别重复丢（地上那份先让对方捡）。
   async give_item(bot, a) {
     const it = findItem(bot, a.item)
     if (!it) throw new Error('背包里没有 ' + a.item)
-    const t = bot.players[a.player || cfg.owner]?.entity
-    if (t) await gotoNear(bot, t.position, 2).catch(() => {})
-    const count = Math.min(parseInt(a.count || '1', 10) || 1, it.count)
-    await bot.toss(it.type, null, count)
-    return '已丢出 ' + it.name + ' x' + count + ' 给 ' + (a.player || cfg.owner)
+    const who = a.player || cfg.owner
+    const t = bot.players[who]?.entity
+    if (!t) throw new Error('看不到 ' + who + '，没丢物品：先让他走近或用 tpa/come 靠近后再给，别隔空丢')
+    await gotoNear(bot, t.position, 2).catch(() => {})
+    const target = bot.players[who]?.entity
+    if (!target || target.position.distanceTo(bot.entity.position) > 4)
+      throw new Error('走不到 ' + who + ' 身边 4 格内，没丢物品：先靠近再给，隔远丢只会掉地上被别人捡')
+    const have = bot.inventory.items().filter(i => i.name === it.name).reduce((s, i) => s + i.count, 0)
+    const want = Math.min(parseInt(a.count || '1', 10) || 1, have)
+    const state = { given: 0 }
+    const onCollect = makeCollectCounter(who, it.name, state)
+    bot.on('playerCollect', onCollect)
+    try {
+      try { await bot.lookAt(target.position.offset(0, 1.2, 0), true) } catch {}
+      let pending = want
+      while (pending > 0) { // 跨堆丢：单堆不够时逐堆补齐
+        const stack = bot.inventory.items().find(i => i.name === it.name)
+        if (!stack) break
+        const n = Math.min(pending, stack.count)
+        await bot.toss(stack.type, null, n)
+        pending -= n
+      }
+      const end = Date.now() + 8000
+      while (Date.now() < end && state.given < want) await new Promise(r => setTimeout(r, 250))
+    } finally { bot.removeListener('playerCollect', onCollect) }
+    const v = deliveryVerdict(state.given, want)
+    if (v === 'full') return '已确认 ' + who + ' 捡到 ' + it.name + ' x' + state.given + '，送达完成'
+    if (v === 'partial') return '只确认 ' + who + ' 捡到 ' + it.name + ' x' + state.given + '/' + want + '，还差 ' + (want - state.given) + ' 个没确认送达：先让对方把地上的捡完再补，别当已给完'
+    throw new Error('已丢出 ' + it.name + ' x' + want + ' 但 8 秒内没确认 ' + who + ' 捡到，物品可能还在地上：别重复丢，先让对方走近捡起或确认背包')
   },
   async tpa(bot, a) { sayChat(bot, '/tpa ' + (a.player || cfg.owner)); return '已发送传送请求，等对方接受' },
   async server_command(bot, a) {
