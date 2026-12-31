@@ -227,15 +227,15 @@ function loadMemoryFile(p) { // 主文件坏了回退 .bak；都坏返回 null
   }
   return null
 }
-let longFacts = [], savedSummary = '', savedHistory = [], taskCheckpoint = null, taskJournal = []
+let longFacts = [], savedSummary = '', savedHistory = [], taskCheckpoint = null, taskJournal = [], dangerCells = []
 {
   const loaded = loadMemoryFile(memPath)
   if (loaded) {
     if (loaded.fromBak) log('[记忆] memory.json 已损坏，已从 memory.json.bak 恢复记忆与任务检查点')
-    longFacts = loaded.m.facts || []; savedSummary = loaded.m.summary || ''; savedHistory = loaded.m.history || []; taskCheckpoint = loaded.m.checkpoint || null; taskJournal = Array.isArray(loaded.m.journal) ? loaded.m.journal.slice(-30) : []
+    longFacts = loaded.m.facts || []; savedSummary = loaded.m.summary || ''; savedHistory = loaded.m.history || []; taskCheckpoint = loaded.m.checkpoint || null; taskJournal = Array.isArray(loaded.m.journal) ? loaded.m.journal.slice(-30) : []; dangerCells = Array.isArray(loaded.m.dangerCells) ? loaded.m.dangerCells.slice(-40) : []
   }
 }
-function saveFacts() { try { atomicWriteJson(memPath, { facts: longFacts, summary: typeof summary !== 'undefined' ? summary : savedSummary, history: (typeof history !== 'undefined' ? history : savedHistory).slice(-30), checkpoint: taskCheckpoint, journal: taskJournal.slice(-30) }) } catch (e) { log('记忆保存失败:', e.message) } }
+function saveFacts() { try { atomicWriteJson(memPath, { facts: longFacts, summary: typeof summary !== 'undefined' ? summary : savedSummary, history: (typeof history !== 'undefined' ? history : savedHistory).slice(-30), checkpoint: taskCheckpoint, journal: taskJournal.slice(-30), dangerCells }) } catch (e) { log('记忆保存失败:', e.message) } }
 // 任务检查点（吸收 CaYa TaskQueue 被打断后重新入队 + ADAM checkpoint）：长任务每步落盘，
 // 断线/重启后凭检查点自动续跑，不再一断线就把任务丢了。完成/喊停/卡死停下时清除。
 let taskGoal = null // 当前任务的可验收目标（见 parseGoal），随检查点落盘，续跑不丢基准
@@ -270,6 +270,53 @@ function recordJournal(outcome, summary) {
   if (!entry) return
   taskJournal = pushJournal(taskJournal, entry)
   saveFacts()
+}
+// 危险区域记忆（吸收 DWLS0396/flybrain-139k-mineflayer-minecraft
+// bot/flymemory.js 的 danger cells：16 格网格记危险度、读取时按半衰期
+// 懒衰减、同格累加封顶 1.0）。适配：旧逻辑死亡只报一次事件，复活/重启后
+// 模型对「这片刚死过」毫无印象，长任务常原路回去再死一遍、掉落越堆越多。
+// 现死亡(0.9)/重创(0.4)记进 memory.json 的 dangerCells（带维度、死因、
+// 死亡次数，上限 40 格），半衰期 30 分钟自动淡忘；感知里站在/靠近
+// 48 格内危险度>=0.3 的区域时带警告，模型先绕开或补装备再决定捡掉落。
+const DANGER_CELL_SIZE = 16, DANGER_HALF_LIFE_MS = 30 * 60 * 1000, DANGER_CAP = 40
+function dangerCellKey(x, z, dim) { return (dim || '') + ':' + Math.floor(x / DANGER_CELL_SIZE) + ':' + Math.floor(z / DANGER_CELL_SIZE) } // 纯函数
+function decayedDanger(cell, now = Date.now()) { // 纯函数：懒衰减，不扫描全表
+  if (!cell || !(cell.danger > 0)) return 0
+  const v = cell.danger * Math.pow(0.5, Math.max(0, now - (cell.at || 0)) / DANGER_HALF_LIFE_MS)
+  return v < 0.05 ? 0 : v
+}
+function noteDangerCell(list, pos, dim, level, cause, now = Date.now()) { // 纯函数
+  if (!pos || !isFinite(pos.x) || !isFinite(pos.z)) return list || []
+  const key = dangerCellKey(pos.x, pos.z, dim)
+  let next = (list || []).filter(c => c && decayedDanger(c, now) > 0) // 顺手清掉已淡忘的
+  const old = next.find(c => c.key === key)
+  const cell = { key, dim: dim || '', x: Math.round(pos.x), y: Math.round(pos.y || 0), z: Math.round(pos.z), danger: Math.min(1, decayedDanger(old, now) + level), cause: String(cause || '').slice(0, 40), deaths: ((old && old.deaths) || 0) + (level >= 0.8 ? 1 : 0), at: now }
+  next = next.filter(c => c.key !== key); next.push(cell)
+  return next.length > DANGER_CAP ? next.slice(-DANGER_CAP) : next
+}
+function dangerWarningText(list, pos, dim, now = Date.now()) { // 纯函数：感知警告行，''=无
+  if (!pos || !Array.isArray(list)) return ''
+  let best = null, bestD = Infinity, bestDanger = 0
+  for (const c of list) {
+    if (!c || (c.dim || '') !== (dim || '')) continue
+    const d = decayedDanger(c, now)
+    if (d < 0.3) continue
+    const dist = Math.hypot(pos.x - c.x, pos.z - c.z)
+    if (dist < bestD) { best = c; bestD = dist; bestDanger = d }
+  }
+  if (!best || bestD > 48) return ''
+  return '\n⚠ 危险记忆：' + (bestD <= 16 ? '你正站在' : '附近约' + Math.round(bestD) + '格处有') +
+    '近期' + (best.deaths > 1 ? '死了' + best.deaths + '次的' : '出过事的') + '区域（约' +
+    best.x + ',' + best.y + ',' + best.z + (best.cause ? '，' + best.cause : '') +
+    '，危险度' + bestDanger.toFixed(2) + '，随时间衰减）；没准备好别原路硬闯，先绕开/补装备/确认危险源已消失，捡掉落也要先想好退路'
+}
+function recordDanger(bot, level, cause) {
+  try {
+    const pos = bot && bot.entity && bot.entity.position
+    if (!pos) return
+    dangerCells = noteDangerCell(dangerCells, pos, String((bot.game && bot.game.dimension) || ''), level, cause)
+    saveFacts()
+  } catch {}
 }
 // 长期记忆有界化（吸收 Parth308/minecraft-ai-civilization
 // agent/decision/dynamicRules.js 的 cap eviction + reinforce：学到的规则
@@ -970,7 +1017,8 @@ function perception(bot) {
   return '位置 ' + Math.round(p.x) + ',' + Math.round(p.y) + ',' + Math.round(p.z) +
     ' 血量 ' + Math.round(bot.health ?? 0) + '/20 饥饿 ' + (bot.food ?? '?') + '/20 时间 ' + when +
     '\n手持 ' + (bot.heldItem ? bot.heldItem.name : '无') + ' 背包: ' + invSummary(bot) +
-    '\n附近玩家: ' + players + '\n附近生物: ' + mobStr + '\n附近方块: ' + blockStr
+    '\n附近玩家: ' + players + '\n附近生物: ' + mobStr + '\n附近方块: ' + blockStr +
+    dangerWarningText(dangerCells, p, String((bot.game && bot.game.dimension) || ''))
 }
 
 // ---- 工具库 ----
@@ -2591,6 +2639,7 @@ function start() {
     const drop = prev - hp, now = Date.now()
     if ((drop >= 8 || (hp <= 6 && drop >= 4)) && now - lastHealthInterruptAt > 15000) {
       lastHealthInterruptAt = now
+      recordDanger(bot, 0.4, damageCauseLabel(bot._lastDamage && bot._lastDamage.type) || '受到重创')
       interruptForWorldEvent(bot, 'damage', '刚受到重创，血量 ' + Math.round(prev) + '→' + Math.round(hp) + recentDamageText(bot._lastDamage, now) + '，先吃/逃/确认攻击者再继续')
       return
     }
@@ -2604,6 +2653,7 @@ function start() {
     const p = bot.entity && bot.entity.position
     const where = p ? '约 ' + Math.round(p.x) + ',' + Math.round(p.y) + ',' + Math.round(p.z) : '未知位置'
     log('死亡（' + where + '），自动复活')
+    recordDanger(bot, 0.9, damageCauseLabel(bot._lastDamage && bot._lastDamage.type) || '死亡') // 危险格落盘，复活/重启后感知仍警告，防原路再死
     markInventoryStale(bot, '刚死亡，掉落未同步') // 新鲜度门：防旧背包假达标
     interruptForWorldEvent(bot, 'death', '我死了，死亡地点' + where + recentDamageText(bot._lastDamage) + '，掉落物可能在那里；复活后先确认位置和背包，决定回去捡还是继续原任务')
     if (currentTask) saveCheckpoint('死亡于' + where + '，复活后继续')
