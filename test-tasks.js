@@ -36,7 +36,7 @@ bot.on('windowOpen', w => {
   console.log('WINDOW', JSON.stringify(w.title).slice(0, 120))
   const items = w.slots.filter(Boolean)
   console.log('window items:', items.map(i => i.name).join(','))
-  const target = items.find(i => /rtp|random|teleport|wild|survival/i.test(i.name + JSON.stringify(i.customName || '')))
+  const target = items.find(i => i.name === 'player_head') || items.find(i => /rtp|random|teleport|wild|survival/i.test(i.name + JSON.stringify(i.customName || '')))
   if (target) { console.log('clicking', target.name, 'slot', target.slot); bot.clickWindow(target.slot, 0, 0).catch(e => console.log('click err', e.message)) }
 })
 
@@ -85,7 +85,8 @@ async function main () {
   // RTP to wilderness
   const beforeRtp = bot.entity.position.clone()
   bot.chat('/rtp')
-  await sleep(8000)
+  for (let i = 0; i < 15 && bot.entity.position.distanceTo(beforeRtp) < 10; i++) await sleep(1000)
+  await sleep(3000)
   const moved = bot.entity.position.distanceTo(beforeRtp)
   state('AFTER_RTP moved=' + moved.toFixed(1))
   const nearPlayers = Object.values(bot.entities).filter(e => e.type === 'player' && e.username !== USER && e.position && e.position.distanceTo(bot.entity.position) < 16).length
