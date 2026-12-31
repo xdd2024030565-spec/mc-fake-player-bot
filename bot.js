@@ -1531,7 +1531,14 @@ const tools = {
       await gotoNear(bot, spot, 3).catch(() => {})
       const block = bot.blockAt(spot)
       if (block && bot.canDigBlock(block)) {
-        try { await equipBestTool(bot, block); await bot.dig(block); done++; fails = 0; if (agentRunning) setStatus('挖矿 ' + done + '/' + count + ' ' + a.block) }
+        try {
+          await equipBestTool(bot, block); await bot.dig(block); done++; fails = 0; if (agentRunning) setStatus('挖矿 ' + done + '/' + count + ' ' + a.block)
+          // 挖完走过去捡掉落物（2026-12-31 rempolon 野外实测：站 3 格外挖掉
+          // 3 个原木，掉落物全留在树下没进背包，验收 0/3）。走到方块位置
+          // 停留等拾取延迟，再继续下一块。
+          await gotoNear(bot, spot, 1).catch(() => {})
+          await new Promise(r => setTimeout(r, 900))
+        }
         catch { dead.add(keyOf(spot)); fails++; i-- } // 挖失败不占名额，换一块
       } else { dead.add(keyOf(spot)); fails++; i-- } // 够不着不占名额，换一块
     }
