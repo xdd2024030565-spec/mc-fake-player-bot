@@ -476,7 +476,17 @@ function parseRetryAfterMs(v, now = Date.now()) { // 纯函数
 function aiBackoffMs(attempt, retryAfterMs) { return Math.max(attempt * 3000, Math.min(retryAfterMs || 0, 60000)) } // 纯函数
 function aiResumeDelayMs(count, retryAfterMs) { return Math.max(20000 * 2 ** (count - 1), Math.min(retryAfterMs || 0, 180000)) } // 纯函数
 let aiCooldownUntil = 0
-async function aiChat(model, messages, maxTokens, temperature) {
+// 输出截断守卫（吸收 benjaminstagnaro/minecraft-agent src/agent/loop.ts：
+// stop_reason=max_tokens 时半截工具调用不执行，参数可能被截断）。旧 aiChat
+// 不看 finish_reason，400 token 截断的 !命令(坐标,数量 可能被解析器当完整
+// 命令执行错参数，或烧格式重试把长任务停掉。现在 finish_reason=length
+// 先放大 3 倍 token 重出一次；仍截断则剥掉尾部未闭合的 !命令，只留想法/
+// 回复，绝不执行半截命令。
+function isTruncatedFinish(reason) { return reason === 'length' || reason === 'max_tokens' } // 纯函数
+function stripIncompleteCommand(text) { // 纯函数：去掉尾部未闭合的 !命令(...
+  return String(text || '').replace(/![A-Za-z_]+\([^)]*$/s, '').trimEnd()
+}
+async function aiChat(model, messages, maxTokens, temperature, _boosted) {
   const cooldownWait = Math.min(aiCooldownUntil - Date.now(), 90000)
   if (cooldownWait > 1000) { log('[AI] 限流冷却中，等 ' + Math.round(cooldownWait / 1000) + 's 再请求'); await new Promise(r => setTimeout(r, cooldownWait)) }
   let lastErr, lastRetryAfterMs = 0
@@ -492,7 +502,16 @@ async function aiChat(model, messages, maxTokens, temperature) {
         signal: ctrl.signal
       })
       const data = await res.json().catch(() => null)
-      if (res.ok && !data?.error) return data?.choices?.[0]?.message?.content || ''
+      if (res.ok && !data?.error) {
+        const choice = data?.choices?.[0]
+        const content = choice?.message?.content || ''
+        if (isTruncatedFinish(choice?.finish_reason)) {
+          if (!_boosted) { log('[AI] 输出被截断(finish_reason=' + choice.finish_reason + ')，放大 token 重出'); return aiChat(model, messages, Math.min((maxTokens || 400) * 3, 2000), temperature, true) }
+          log('[AI] 放大后仍截断，剥掉未闭合命令不执行半截调用')
+          return stripIncompleteCommand(content)
+        }
+        return content
+      }
       const msg = data?.error?.message || ('HTTP ' + res.status)
       lastErr = new Error(msg)
       // 错误分类（吸收 aiplayer-mc-bot 的 retryable 标记）：429/5xx 可重试，
