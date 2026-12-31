@@ -19,7 +19,7 @@ function nextReply (messages) {
   const plan = [
     '好，我先看看现在在哪、背包里有什么。\n!status()',
     '去砍3个原木。\n!mine("' + logType + '", 3)',
-    '原木到手，合成木板。\n!craft("oak_planks", 2)',
+    '原木到手，合成木板。\n!craft("' + logType.replace('_log','_planks') + '", 2)',
     '把掉落物捡干净。\n!collect_items()',
     'Done: chopped the logs, crafted planks, collected the drops.'
   ]
