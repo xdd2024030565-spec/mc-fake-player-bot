@@ -21,7 +21,7 @@ function nextReply (messages) {
     '去砍3个原木。\n!mine("' + logType + '", 3)',
     '原木到手，合成木板。\n!craft("oak_planks", 2)',
     '把掉落物捡干净。\n!collect_items()',
-    '搞定了：原木砍了、木板合了、掉落物也捡了，你看背包验收。'
+    'Done: chopped the logs, crafted planks, collected the drops.'
   ]
   const text = plan[Math.min(step, plan.length - 1)]
   step++
