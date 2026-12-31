@@ -227,15 +227,15 @@ function loadMemoryFile(p) { // 主文件坏了回退 .bak；都坏返回 null
   }
   return null
 }
-let longFacts = [], savedSummary = '', savedHistory = [], taskCheckpoint = null, taskJournal = [], dangerCells = []
+let longFacts = [], savedSummary = '', savedHistory = [], taskCheckpoint = null, taskJournal = [], dangerCells = [], chestLedger = []
 {
   const loaded = loadMemoryFile(memPath)
   if (loaded) {
     if (loaded.fromBak) log('[记忆] memory.json 已损坏，已从 memory.json.bak 恢复记忆与任务检查点')
-    longFacts = loaded.m.facts || []; savedSummary = loaded.m.summary || ''; savedHistory = loaded.m.history || []; taskCheckpoint = loaded.m.checkpoint || null; taskJournal = Array.isArray(loaded.m.journal) ? loaded.m.journal.slice(-30) : []; dangerCells = Array.isArray(loaded.m.dangerCells) ? loaded.m.dangerCells.slice(-40) : []
+    longFacts = loaded.m.facts || []; savedSummary = loaded.m.summary || ''; savedHistory = loaded.m.history || []; taskCheckpoint = loaded.m.checkpoint || null; taskJournal = Array.isArray(loaded.m.journal) ? loaded.m.journal.slice(-30) : []; dangerCells = Array.isArray(loaded.m.dangerCells) ? loaded.m.dangerCells.slice(-40) : []; chestLedger = sanitizeChestLedger(loaded.m.chestLedger)
   }
 }
-function saveFacts() { try { atomicWriteJson(memPath, { facts: longFacts, summary: typeof summary !== 'undefined' ? summary : savedSummary, history: (typeof history !== 'undefined' ? history : savedHistory).slice(-30), checkpoint: taskCheckpoint, journal: taskJournal.slice(-30), dangerCells }) } catch (e) { log('记忆保存失败:', e.message) } }
+function saveFacts() { try { atomicWriteJson(memPath, { facts: longFacts, summary: typeof summary !== 'undefined' ? summary : savedSummary, history: (typeof history !== 'undefined' ? history : savedHistory).slice(-30), checkpoint: taskCheckpoint, journal: taskJournal.slice(-30), dangerCells, chestLedger }) } catch (e) { log('记忆保存失败:', e.message) } }
 // 任务检查点（吸收 CaYa TaskQueue 被打断后重新入队 + ADAM checkpoint）：长任务每步落盘，
 // 断线/重启后凭检查点自动续跑，不再一断线就把任务丢了。完成/喊停/卡死停下时清除。
 let taskGoal = null // 当前任务的可验收目标（见 parseGoal），随检查点落盘，续跑不丢基准
@@ -270,6 +270,58 @@ function recordJournal(outcome, summary) {
   if (!entry) return
   taskJournal = pushJournal(taskJournal, entry)
   saveFacts()
+}
+
+// 仓储账本（吸收 LudensAgent/curio-legacy src/memory/chest-memory.ts +
+// container-ledger.ts 的精确账本：只记真实开箱看到的全量快照、按维度+
+// 坐标索引、未观察期间只标 possiblyStale 不假装准、recall 按距离排序）。
+// 适配：旧逻辑 view_chest/存取只认附近最近的箱子，存完东西转身就忘，
+// 长任务/重启后找材料只能逐个箱子乱翻或重新采集。现在每次开箱/存取
+// 复验都把全量内容落盘 memory.json（上限20箱），感知带最近3箱摘要，
+// 取物在近箱扑空时报错直接指路账本里记着该物品的箱子坐标。
+const CHEST_LEDGER_CAP = 20
+function aggregateChestItems(items) { // 纯函数：同名合并、去零、按数量降序
+  const map = new Map()
+  for (const i of (Array.isArray(items) ? items : [])) if (i && i.name && i.count > 0) map.set(i.name, (map.get(i.name) || 0) + i.count)
+  return [...map].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count).slice(0, 54)
+}
+function sanitizeChestLedger(list) { // 纯函数：读盘清洗；重启后内容可能被别人动过，一律标 stale 待重开确认
+  const out = []
+  for (const c of (Array.isArray(list) ? list : [])) {
+    if (!c || !isFinite(c.x) || !isFinite(c.y) || !isFinite(c.z)) continue
+    out.push({ dim: String(c.dim || ''), x: Math.round(c.x), y: Math.round(c.y), z: Math.round(c.z), block: String(c.block || 'chest'), items: aggregateChestItems(c.items), at: c.at || 0, stale: true })
+  }
+  return out.slice(-CHEST_LEDGER_CAP)
+}
+function noteChestSnapshot(list, pos, dim, block, items, now = Date.now()) { // 纯函数：全量快照覆盖同坐标旧账
+  if (!pos || !isFinite(pos.x)) return list || []
+  const entry = { dim: dim || '', x: Math.round(pos.x), y: Math.round(pos.y), z: Math.round(pos.z), block: block || 'chest', items: aggregateChestItems(items), at: now, stale: false }
+  const next = (list || []).filter(c => !(c.dim === entry.dim && c.x === entry.x && c.y === entry.y && c.z === entry.z)).concat(entry)
+  return next.length > CHEST_LEDGER_CAP ? next.slice(-CHEST_LEDGER_CAP) : next
+}
+function chestLedgerText(list, pos, dim) { // 纯函数：感知行，最近3箱、每箱最多4样
+  if (!pos || !Array.isArray(list) || !list.length) return ''
+  const near = list.filter(c => (c.dim || '') === (dim || ''))
+    .map(c => ({ c, d: Math.round(Math.hypot(pos.x - c.x, pos.z - c.z)) })).sort((a, b) => a.d - b.d).slice(0, 3)
+  if (!near.length) return ''
+  return '\n仓储账本（开箱实测，stale=重启后未复验可能已变）: ' + near.map(({ c, d }) =>
+    c.block + '(' + c.x + ',' + c.y + ',' + c.z + '，约' + d + '格' + (c.stale ? '，stale' : '') + '): ' +
+    (c.items.slice(0, 4).map(i => i.name + 'x' + i.count).join(',') || '空') + (c.items.length > 4 ? '等' + c.items.length + '种' : '')).join('；')
+}
+function chestRecallText(list, item, pos, dim) { // 纯函数：哪箱记着这东西，近的在前
+  if (!item || !Array.isArray(list)) return ''
+  const hits = []
+  for (const c of list) {
+    if ((c.dim || '') !== (dim || '')) continue
+    const m = c.items.find(i => i.name === item) || c.items.find(i => i.name.includes(item))
+    if (m) hits.push({ c, m, d: pos ? Math.round(Math.hypot(pos.x - c.x, pos.z - c.z)) : 0 })
+  }
+  if (!hits.length) return ''
+  hits.sort((a, b) => a.d - b.d)
+  return '；账本里记着 ' + hits.map(h => h.m.name + 'x' + h.m.count + ' 在 ' + h.c.block + '(' + h.c.x + ',' + h.c.y + ',' + h.c.z + '，约' + h.d + '格' + (h.c.stale ? '，stale未复验' : '') + ')').join('、') + '，先 goto 到那箱子旁再取，别在近箱死磕'
+}
+function recordChest(bot, pos, block, items) {
+  try { chestLedger = noteChestSnapshot(chestLedger, pos, String((bot.game && bot.game.dimension) || ''), block, items); saveFacts() } catch {}
 }
 // 危险区域记忆（吸收 DWLS0396/flybrain-139k-mineflayer-minecraft
 // bot/flymemory.js 的 danger cells：16 格网格记危险度、读取时按半衰期
@@ -1132,7 +1184,8 @@ function perception(bot) {
     ' 血量 ' + Math.round(bot.health ?? 0) + '/20 饥饿 ' + (bot.food ?? '?') + '/20 时间 ' + when +
     '\n手持 ' + (bot.heldItem ? bot.heldItem.name : '无') + ' 背包: ' + invSummary(bot) +
     '\n附近玩家: ' + players + '\n附近生物: ' + mobStr + '\n附近方块: ' + blockStr +
-    dangerWarningText(dangerCells, p, String((bot.game && bot.game.dimension) || ''))
+    dangerWarningText(dangerCells, p, String((bot.game && bot.game.dimension) || '')) +
+    chestLedgerText(chestLedger, p, String((bot.game && bot.game.dimension) || ''))
 }
 
 // ---- 工具库 ----
@@ -1843,8 +1896,9 @@ const tools = {
     await gotoNear(bot, found.position, 3)
     const win = await bot.openContainer(bot.blockAt(found.position))
     try {
+      recordChest(bot, found.position, found.name, win.containerItems())
       const items = win.containerItems().map(i => i.name + 'x' + i.count).join(', ') || '空'
-      return '箱子内容: ' + items
+      return '箱子内容(' + found.position.x + ',' + found.position.y + ',' + found.position.z + '，已记账): ' + items
     } finally { closeWindowIfCurrent(bot, win) }
   },
   async wait(bot, a) { const sec = Math.min(+(a.seconds || 5), 120); await new Promise(r => setTimeout(r, sec * 1000)); return '已等待 ' + sec + ' 秒' },
@@ -1933,7 +1987,8 @@ async function chestMove(bot, a, deposit) {
   try {
     const src = deposit ? findItem(bot, a.item)
       : (win.containerItems().find(i => i.name === a.item) || win.containerItems().find(i => i.name.includes(a.item)))
-    if (!src) throw new Error((deposit ? '背包里没有 ' : '箱子里没有 ') + a.item)
+    recordChest(bot, found.position, found.name, win.containerItems())
+    if (!src) throw new Error((deposit ? '背包里没有 ' : '箱子里没有 ') + a.item + (deposit ? '' : chestRecallText(chestLedger, a.item, bot.entity && bot.entity.position, String((bot.game && bot.game.dimension) || ''))))
     const type = src.type, name = src.name
     const available = totalOf(deposit ? bot.inventory.items() : win.containerItems(), type)
     const count = Math.min(parseInt(a.count || '1', 10) || 1, available)
@@ -1948,9 +2003,10 @@ async function chestMove(bot, a, deposit) {
     if (!toolCancelled(bot, gen)) { // 已被喊停/打断就别再开箱，背包侧数字照报
       try {
         const win2 = await bot.openContainer(bot.blockAt(found.position))
-        try { chestAfter = totalOf(win2.containerItems(), type) } finally { closeWindowIfCurrent(bot, win2) }
+        try { chestAfter = totalOf(win2.containerItems(), type); recordChest(bot, found.position, found.name, win2.containerItems()) } finally { closeWindowIfCurrent(bot, win2) }
       } catch {}
     }
+    if (chestAfter == null) { chestLedger = chestLedger.map(c => (c.x === found.position.x && c.y === found.position.y && c.z === found.position.z) ? { ...c, stale: true } : c); saveFacts() } // 复验没开成：账本是存取前快照，标 stale 别当准数
     const v = chestTxVerdict(deposit, count, playerBefore, playerAfter, chestBefore, chestAfter)
     const verb = deposit ? '存入' : '取出'
     if (!v.ok) throw new Error(verb + '未完全成功：想' + verb + ' ' + name + ' x' + count + '，背包实际' + (deposit ? '减少' : '增加') + ' ' + v.moved + (v.chestMoved == null ? '（箱内未复验）' : '，箱内实际' + (deposit ? '增加' : '减少') + ' ' + v.chestMoved) + '。先感知核对现状，只补差额，不要整批重做')
