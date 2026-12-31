@@ -557,6 +557,22 @@ function stallWatchEnabled(name, ms) { return ms >= 150000 && !STALL_EXEMPT_TOOL
 function stallDue(sig, lastSig, stableSince, now, thresholdMs = 90000) { // 纯函数
   return !!sig && sig === lastSig && stableSince > 0 && now - stableSince >= thresholdMs
 }
+// 进展租约（吸收 bingdongni/MineAgent engine/task/TaskLease.java 的三层
+// 租约：有进展就续租、无进展租约自然到期、另设硬上限防无限走）：旧
+// watchdog 是固定总时长，goto/collect_items 180s、explore 300s 到点就
+// 硬杀——绕湖绕山健康赶路 3 分钟还没到也被当超时打断，长任务反复从头
+// 走。现在移动类长工具改租约制：初始租约=原超时，世界签名（位置/背包/
+// 血量/手持）每 10s 采样有变化就续租 60s，硬上限为原超时 4 倍封顶
+// 15 分钟；无进展不续租，到期照常中断（90s 停滞检测仍先行）。mine 已按
+// 数量缩放超时、smelt/wait 是原地等待，都不套租约。
+// lease-begin
+const LEASE_TOOLS = new Set(['goto', 'come', 'move_away', 'go_surface', 'collect_items', 'explore'])
+function leaseHardCapMs(name, ms) { return LEASE_TOOLS.has(name) ? Math.min(ms * 4, 900000) : ms } // 纯函数
+function leaseRenew(prevDeadline, start, hardCapMs, now) { // 纯函数：续租60s，不超硬上限
+  return Math.min(Math.max(prevDeadline, now + 60000), start + hardCapMs)
+}
+function leaseExpired(deadline, now) { return now >= deadline } // 纯函数
+// lease-end
 async function runToolWithWatchdog(bot, name, fn, args, msOverride) {
   const ms = msOverride || toolTimeoutMs(name, args)
   await waitZombieTool(bot, name)
@@ -575,12 +591,26 @@ async function runToolWithWatchdog(bot, name, fn, args, msOverride) {
     return await Promise.race([
       work,
       new Promise((_, reject) => {
-        timer = setTimeout(() => {
+        const fireTimeout = (detail) => {
           if (bot._toolGen === gen) bot._toolGen = ++toolGen // 作废世代，僵尸循环自退
           markZombieTool(bot)
           cancelToolSideEffects(bot)
-          reject(new Error(name + ' 执行超时(' + Math.round(ms / 1000) + 's)已强制中断，换个方法或先确认位置再重试'))
-        }, ms)
+          reject(new Error(name + ' 执行超时(' + detail + ')已强制中断，换个方法或先确认位置再重试'))
+        }
+        if (LEASE_TOOLS.has(name)) { // 进展租约：有进展续租，健康长途不被固定超时硬杀
+          const start = Date.now(), hardCap = leaseHardCapMs(name, ms)
+          let deadline = start + ms, lastLeaseSig = toolStallSignature(bot)
+          timer = setInterval(() => {
+            if (rec.settled || bot._toolGen !== gen) return
+            const now = Date.now(), sig = toolStallSignature(bot)
+            if (sig && sig !== lastLeaseSig) { lastLeaseSig = sig; deadline = leaseRenew(deadline, start, hardCap, now) }
+            if (leaseExpired(deadline, now))
+              fireTimeout(now - start >= hardCap ? '已达硬上限' + Math.round(hardCap / 1000) + 's' : Math.round(ms / 1000) + 's内无进展续租')
+          }, 10000)
+          if (timer.unref) timer.unref()
+        } else {
+          timer = setTimeout(() => fireTimeout(Math.round(ms / 1000) + 's'), ms)
+        }
         if (stallWatchEnabled(name, ms)) { // 工具内停滞检测（见 toolStallSignature 注释）
           let lastSig = toolStallSignature(bot), stableSince = Date.now()
           stallTimer = setInterval(() => {
@@ -598,7 +628,7 @@ async function runToolWithWatchdog(bot, name, fn, args, msOverride) {
         }
       })
     ])
-  } finally { clearTimeout(timer); clearInterval(stallTimer); if (bot._currentToolGen === gen) { bot._currentTool = ''; bot._currentToolGen = 0 } }
+  } finally { clearTimeout(timer); clearInterval(timer); clearInterval(stallTimer); if (bot._currentToolGen === gen) { bot._currentTool = ''; bot._currentToolGen = 0 } }
 }
 // 反射单飞互斥（吸收 mentifaber29/voxelborne src/body/context.ts 的 hand Mutex：
 // 吃/挖/放共用一只手，等待要有上限、嵌套等待不能死等）：旧自主定时器每 5 秒
