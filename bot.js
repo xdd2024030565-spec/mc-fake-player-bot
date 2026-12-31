@@ -1139,6 +1139,22 @@ function perception(bot) {
 function findItem(bot, name) {
   return bot.inventory.items().find(i => i.name === name) || bot.inventory.items().find(i => i.name.includes(name))
 }
+// 放置确认超时竞速（吸收 Baizhi-Angelica/mc-geminicat-companion
+// bot/src/companionSafety.js placeSurvivalBlock）：mineflayer placeBlock
+// 被服务器拒绝时要等满约 5 秒才抛错，place_block 逐面试依托最多 6 面
+// = 干等 30 秒，place_torch 同理挂住。改竞速：1.5 秒没确认就先返回
+// 交回读判定（可能已落位只是确认迟到），迟到的拒绝吞掉防未处理异常。
+// place-ack-begin
+async function placeBlockAck(bot, ref, face, ms = 1500) {
+  let timer
+  try {
+    return await Promise.race([
+      Promise.resolve().then(() => bot.placeBlock(ref, face)).then(() => true, () => false),
+      new Promise(r => { timer = setTimeout(() => r(false), ms) })
+    ])
+  } finally { clearTimeout(timer) }
+}
+// place-ack-end
 // ---- 悬崖边缘守卫（吸收 yc-software/minecraft-agent-harness guards.js edgeGuardTick）----
 // pathfinder 默认 maxDropDown=4 + allowParkour，手机延迟下跟随/寻路常冲下悬崖摔死、
 // 长任务直接断。确定性物理 tick 守卫：地面移动前方 0.7 格四角全是 >3 格落差
@@ -1616,7 +1632,7 @@ const tools = {
       const ref = bot.blockAt(dest.offset(off[0], off[1], off[2]))
       if (!ref || /^(air|cave_air|void_air|water|lava)$/.test(ref.name)) continue
       tried++
-      try { await bot.placeBlock(ref, new Vec3(-off[0], -off[1], -off[2])) } catch (e) { lastErr = e.message; continue }
+      await placeBlockAck(bot, ref, new Vec3(-off[0], -off[1], -off[2])) // 超时/拒绝不干等，回读说了算
       await new Promise(r => setTimeout(r, 600)) // 等服务器回声，太早回读会误报没落位
       const landed = bot.blockAt(dest)
       if (landed && landed.name !== 'air' && landed.name !== 'cave_air')
@@ -1833,8 +1849,11 @@ const tools = {
     if (!torch) throw new Error('背包没有火把')
     await bot.equip(torch, 'hand')
     const below = bot.blockAt(bot.entity.position.offset(0, -1, 0))
-    await bot.placeBlock(below, new Vec3(0, 1, 0))
-    return '已插火把'
+    await placeBlockAck(bot, below, new Vec3(0, 1, 0))
+    await new Promise(r => setTimeout(r, 400))
+    const at = bot.blockAt(bot.entity.position)
+    if (at && at.name === 'torch') return '已插火把（回读确认）'
+    throw new Error('火把没插上（脚下是 ' + (below?.name || '未知') + '、此处是 ' + (at?.name || '未知') + '），换个位置或先放实心方块再插，别原样重试')
   },
   async status(bot) { return perception(bot) }
 }
