@@ -1047,6 +1047,21 @@ function installBreathReflex(bot) {
     } catch {}
   })
 }
+// 防踢挂机让路（吸收 nooblk-98/MineBot src/antiAfk.js 的 pauseAntiAfk/
+// resumeAntiAfk：导航/睡觉/取食期间暂停随机动作，免得和 pathfinder 抢
+// control states）：旧逻辑每 50 秒无条件转头+跳 300ms，长任务执行中也照
+// 跳——转头打断挖矿/攻击的 lookAt，定时松跳会误关 pathfinder 上台阶正按
+// 的跳跃（和上一轮呼吸反射同类），寻路卡住多半就这么来的。现在只在真
+// 空闲（无任务/无工具/无寻路目标/没在挖/没睡觉/活着）时才动；跳起后
+// 300ms 内若任务已启动，松跳也让路给新主人，不误关它的跳。
+// afk-begin
+function afkShouldAct(s) { // 纯函数
+  return !!(s && s.hasEntity && s.health > 0 && !s.agentRunning && !s.currentTool && !s.hasGoal && !s.digging && !s.isSleeping)
+}
+// afk-end
+function afkState(bot) {
+  return { hasEntity: !!bot.entity, health: bot.health, agentRunning, currentTool: bot._currentTool || '', hasGoal: !!(bot.pathfinder && bot.pathfinder.goal), digging: !!bot.targetDigBlock, isSleeping: !!bot.isSleeping }
+}
 // 伤害来源追踪（吸收 yc-software/minecraft-agent-harness src/body/hurt-cause.js
 // installDamageTypes）：旧逻辑掉血/死亡事件只报血量数字，模型分不清是岩浆、
 // 摔落、饥饿还是被怪打，只能猜——猜错就原地吃东西被岩浆烧死、或对着饥饿
@@ -3210,12 +3225,13 @@ function start() {
       if (!bot.entity || ++swings > 10) return clearInterval(swingTimer)
       try { bot.swingArm() } catch {}
     }, 3000)
-    // 防踢挂机：每 50 秒轻微转头+小跳
+    // 防踢挂机：每 50 秒轻微转头+小跳，只在真空闲时动（afkShouldAct），
+    // 任务/寻路/挖矿/睡觉中让路，防抢方向盘和误关 pathfinder 的跳跃
     bot._afk = setInterval(() => {
-      if (!bot.entity) return
+      if (!afkShouldAct(afkState(bot))) return
       bot.look(bot.entity.yaw + 0.3, 0, false)
       bot.setControlState('jump', true)
-      setTimeout(() => bot.setControlState('jump', false), 300)
+      setTimeout(() => { if (!(bot.pathfinder && bot.pathfinder.goal)) bot.setControlState('jump', false) }, 300) // 已开始寻路则跳跃归 pathfinder 管，不误关；否则松手防跳跃键残留按住
     }, 50000)
     // 自主模式：自动吃 / 捡掉落 / 低血逃跑
     let tick = 0
