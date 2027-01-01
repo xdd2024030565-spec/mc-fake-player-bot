@@ -1675,10 +1675,20 @@ const tools = {
         try {
           await equipBestTool(bot, block); await bot.dig(block); done++; fails = 0; if (agentRunning) setStatus('挖矿 ' + done + '/' + count + ' ' + a.block)
           // 挖完走过去捡掉落物（2026-12-31 rempolon 野外实测：站 3 格外挖掉
-          // 3 个原木，掉落物全留在树下没进背包，验收 0/3）。走到方块位置
-          // 停留等拾取延迟，再继续下一块。
-          await gotoNear(bot, spot, 1).catch(() => {})
-          await new Promise(r => setTimeout(r, 900))
+          // 3 个原木，掉落物全留在树下没进背包，验收 0/3；2027-01-01 复测：
+          // 朝树干位置寻路 GoalNear(1) 会挂住——目标在树里面不可达）。
+          // 先等掉落物实体生成，朝掉落物实体走；找不到实体就朝方块位置
+          // 直走贴近（不寻路），停留等拾取延迟，再继续下一块。
+          await new Promise(r => setTimeout(r, 400))
+          const drop = Object.values(bot.entities).find(e => e && e.name === 'item' && e.position && e.position.distanceTo(spot) <= 6)
+          if (drop) await gotoNear(bot, drop.position, 0).catch(() => {})
+          else {
+            await bot.lookAt(spot.offset(0.5, 0.5, 0.5), true).catch(() => {})
+            bot.setControlState('forward', true); bot.setControlState('jump', true)
+            await new Promise(r => setTimeout(r, 1200))
+            bot.setControlState('forward', false); bot.setControlState('jump', false)
+          }
+          await new Promise(r => setTimeout(r, 700))
         }
         catch { dead.add(keyOf(spot)); fails++; i-- } // 挖失败不占名额，换一块
       } else { dead.add(keyOf(spot)); fails++; i-- } // 够不着不占名额，换一块
