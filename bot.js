@@ -621,13 +621,37 @@ function cancelToolSideEffects(bot) { // 取消的统一收尾：停寻路/控�
 // 还没自退，两个工具抢 pathfinder/换手持物/点窗口，长任务莫名 derail。
 // 现在超时/打断/喊停把未结束的工具登记为僵尸，下一个普通工具先等它
 // 真正收尾（上限 3 秒防死等）；吃/逃是紧急优先级不等，直接抢占。
-function markZombieTool(bot) { if (bot && bot._toolWork && !bot._toolWork.settled) bot._zombieWork = bot._toolWork }
+// 后继不竞速未收尾工具（吸收 piggy4/steveX src/agent/action_executor.js：
+// 「Do not race an uncooperative handler: its successor must wait for actual
+// settlement」）：旧逻辑等僵尸 3 秒没退就照样开新工具，两边抢 pathfinder/
+// 手持物/窗口正是长任务 derail 的来源。现在等满 3 秒仍未真正收尾就拒绝
+// 启动新工具并回喂模型先 wait/status，等它退了再继续；吃/逃紧急豁免，
+// wait/status/say 不占手也豁免（否则没法等）。僵尸超 30 秒还没退说明底层
+// 调用真挂死，强制放行防整任务死锁（世代已作废、副作用已清理）。
+const ZOMBIE_WAIT_MS = 3000, ZOMBIE_FORCE_MS = 30000
+const ZOMBIE_EXEMPT_TOOLS = new Set(['eat', 'flee', 'wait', 'status', 'say'])
+function zombieGate(z, name, now = Date.now()) { // 纯函数：'clear'|'exempt'|'wait'|'force'
+  if (!z || z.settled) return 'clear'
+  if (ZOMBIE_EXEMPT_TOOLS.has(name)) return 'exempt'
+  return now - (z.zombieSince || now) >= ZOMBIE_FORCE_MS ? 'force' : 'wait'
+}
+function markZombieTool(bot) {
+  if (bot && bot._toolWork && !bot._toolWork.settled) {
+    if (!bot._toolWork.zombieSince) bot._toolWork.zombieSince = Date.now()
+    bot._zombieWork = bot._toolWork
+  }
+}
 async function waitZombieTool(bot, name) {
   const z = bot && bot._zombieWork
-  if (!z || z.settled || name === 'eat' || name === 'flee') { if (z && z.settled) bot._zombieWork = null; return }
+  const gate = zombieGate(z, name)
+  if (gate === 'clear') { if (z && z.settled) bot._zombieWork = null; return }
+  if (gate === 'exempt') return
+  if (gate === 'force') { log('[系统] 上一工具（' + z.name + '）超 30 秒未收尾，判定挂死，强制放行 ' + name); bot._zombieWork = null; return }
   log('[系统] 等上一工具（' + z.name + '）收尾再执行 ' + name)
-  await Promise.race([z.promise.catch(() => {}), new Promise(r => setTimeout(r, 3000))])
-  if (bot._zombieWork === z && z.settled) bot._zombieWork = null
+  await Promise.race([z.promise.catch(() => {}), new Promise(r => setTimeout(r, ZOMBIE_WAIT_MS))])
+  if (z.settled) { if (bot._zombieWork === z) bot._zombieWork = null; return }
+  if (zombieGate(z, name) === 'force') { log('[系统] 上一工具（' + z.name + '）超 30 秒未收尾，判定挂死，强制放行 ' + name); if (bot._zombieWork === z) bot._zombieWork = null; return }
+  throw new Error('上一工具 ' + z.name + ' 尚未真正收尾（超时/打断后底层还没退），' + name + ' 未启动以免两边抢寻路/手持物；先 wait(3) 或 status 确认，再重试原计划，不要换别的动作硬顶')
 }
 // 工具内停滞检测（吸收 Cymew/DeepClef DeepSeekAgent 的 stallRef：每 30s
 // 查任务描述、连续 6 次不变就提前回喂模型重规划，不等满工具超时）：
