@@ -266,6 +266,28 @@ function pushJournal(list, entry, cap = 30) { // 纯函数：连续相同条目�
   return next.length > cap ? next.slice(-cap) : next
 }
 function recentJournalText(list, n = 5) { return list.slice(-n).join('\n- ') } // 纯函数
+// 经验汇总（吸收 snowman6-git/Miya 的 QED：同 goal 历史压成 n/成功率/最近连败
+// 喂回决策，主人喊停不算成败）：旧 journal 只喂最近 5 条原文，同一任务连败
+// 3 次散在记录里模型看不出规律、重发时原样再撞。现按任务名分组汇总，
+// 连败>=2 的明确标出，逼模型先换方法/补前置而不是原样重试。
+function journalExperienceText(list) { // 纯函数
+  const groups = new Map()
+  ;(Array.isArray(list) ? list : []).forEach((e, i) => {
+    const m = String(e || '').match(/^(.+?) -> ([^：]+)：/)
+    if (!m || m[2] === '主人喊停') return
+    const g = groups.get(m[1]) || { task: m[1], n: 0, ok: 0, outcomes: [], last: i }
+    g.n++; if (m[2] === '完成') g.ok++; g.outcomes.push(m[2]); g.last = i; groups.set(m[1], g)
+  })
+  const rows = [...groups.values()].map(g => {
+    let recentFail = 0
+    for (let i = g.outcomes.length - 1; i >= 0 && g.outcomes[i] !== '完成'; i--) recentFail++
+    return { ...g, recentFail }
+  }).filter(g => g.n >= 2 || g.recentFail >= 2)
+    .sort((a, b) => b.recentFail - a.recentFail || b.last - a.last).slice(0, 3)
+  if (!rows.length) return ''
+  return '\n任务经验汇总（同类任务历史：连败>=2 禁止原样重试，先换方法/换区域/补前置）：\n- ' +
+    rows.map(g => '「' + g.task + '」共' + g.n + '次成功' + g.ok + '次（' + Math.round(g.ok / g.n * 100) + '%），最近连败' + g.recentFail + '次').join('\n- ')
+}
 function recordJournal(outcome, summary) {
   const entry = makeJournalEntry(currentTask, outcome, summary)
   if (!entry) return
@@ -2129,6 +2151,7 @@ function systemPrompt() {
     (longFacts.length ? '\n长期记忆: ' + longFacts.join('；') : '') +
     (summary ? '\n对话摘要: ' + summary : '') +
     (taskJournal.length ? '\n最近任务记录（新任务先看：失败/卡住过的不要原样重蹈，先换方法或补前置）：\n- ' + recentJournalText(taskJournal) : '') +
+    journalExperienceText(taskJournal) +
     setbackText()
 }
 
