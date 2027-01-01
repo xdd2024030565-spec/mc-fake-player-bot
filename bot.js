@@ -2319,6 +2319,27 @@ const POLLING_TOOLS = new Set(['status', 'wait', 'say'])
 function isPollingTool(name) { return POLLING_TOOLS.has(name) } // 纯函数
 function pollingVerdict(streak) { return streak >= 20 ? 'stop' : streak >= 10 ? 'warn' : '' } // 纯函数
 
+// 跨工具无进展守卫（吸收 DEARSHARK123/mc-agent-eval src/decision/stepper.js
+// 的 sameState/no_progress：连续观察到完全相同的状态=上一步什么都没改变，
+// 同样的问题只会买到同样的答案）：旧守卫全按「同一动作」计数——同参数连败、
+// 同类连败、同错误签名、停滞指纹、往返/多步循环——模型换着工具打转时
+// （equip→collect 无掉落→goto 原地→craft 失败→equip 另一件…每步或成功或
+// 失败、签名全不同）每个计数都被下一步清零，长任务能这样烧几十步 API。
+// 现在按世界状态指纹（位置/背包/维度）跨工具累计：一步执行完指纹没变
+// 就 +1（失败也算，换工具失败同样是没进展），真变化清零；6 步警告、
+// 10 步停下汇报。信息/异步/生存类工具（看箱、读书记忆、tpa、睡觉、吃、
+// 逃、打、开门用物品这类不改指纹但有意义的）中立：不计数也不清零，
+// 免得插一步 status 就把计数洗掉；轮询工具同样中立（另有轮询上限管）。
+// mine/explore 成功算真进展（挖掉方块但掉落没捡到指纹也不变，不能误杀）。
+const NO_PROGRESS_EXEMPT = new Set(['status', 'wait', 'say', 'attack_nearest', 'eat', 'flee', 'sleep', 'remember', 'forget', 'read_book', 'view_chest', 'tpa', 'server_command', 'interact_block', 'use_item', 'stop_follow'])
+function noProgressStep(prev, tool, fpBefore, fpAfter, ok) { // 纯函数：返回新的无进展连步数
+  if (NO_PROGRESS_EXEMPT.has(tool)) return prev
+  if (fpBefore && fpAfter && fpBefore !== fpAfter) return 0
+  if (ok && PROGRESS_TOOLS.has(tool)) return 0
+  return prev + 1
+}
+function noProgressVerdict(streak) { return streak >= 10 ? 'stop' : streak >= 6 ? 'warn' : '' } // 纯函数
+
 // 过期计划守卫（吸收 VasilisDragon/cairn 的 plan_guard stale-plan activation）：
 // 感知喂给模型后，模型思考要几秒到几十秒，期间可能被击退/掉落/传送、
 // 掉血、怪贴脸。旧逻辑拿着过期感知照样执行工具（如回头挖空气、
@@ -2561,6 +2582,7 @@ async function agentLoop(bot, from, text) {
     let pollStreak = 0 // 连续轮询（status/wait/say）步数，见 isPollingTool
     let unverifiedKey = '', unverifiedStreak = 0 // 同获取工具同目标连着未验证次数，见 unverifiedAcquire
     let episodeRefusals = 0 // 连续被失败记忆拒绝次数，模型不改招就停下汇报防空转
+    let noProgressStreak = 0 // 跨工具无进展连步数（见 noProgressStep），换工具打转也累计
     const stateFp = () => { try { const p = bot.entity.position; const inv = bot.inventory.items().map(i => i.name + ':' + i.count).sort().join(','); return [p.x.toFixed(0), p.y.toFixed(0), p.z.toFixed(0), String((bot.game && bot.game.dimension) || ''), inv].join('|') } catch { return '' } } // 不含血量/饥饿：挨打回血不算进展（见 toolStallSignature），否则原地重复动作时停滞计数被血量变化反复清零
     if (taskLike && !text.startsWith('[续跑]')) saveCheckpoint('任务开始')
     for (let step = 0; ; step++) { // 无轮数限制，做到完成或主人喊停
@@ -2704,6 +2726,7 @@ async function agentLoop(bot, from, text) {
       toolStartedAt = Date.now()
       const toolStartLocal = toolStartedAt
       const invBefore = invTotal()
+      const fpBeforeTool = stateFp() // 跨工具无进展守卫：执行前状态指纹
       const targetCount = () => { try { const n = (out.args || {}).item; return n ? bot.inventory.items().filter(i => i.name === n).reduce((s2, i) => s2 + i.count, 0) : 0 } catch { return 0 } }
       const targetBefore = targetCount()
       try {
@@ -2749,7 +2772,8 @@ async function agentLoop(bot, from, text) {
       if (!eventInterrupted && !stallExempt) stallSeen.set(stallKey, stallCount)
       if (stallSeen.size > 200) stallSeen.clear()
       // 压力取各守卫最严重者（真成功且状态有变化时自然降回低温）；下一步思考据此升温换思路
-      loopPressure = eventInterrupted ? loopPressure : Math.max(failStreak, coarseFail - 1, errSigStreak, stallCount - 1, ppCycles >= 2 ? 3 : 0, cyc.reps >= 2 ? 3 : 0)
+      if (!eventInterrupted) noProgressStreak = noProgressStep(noProgressStreak, out.tool, fpBeforeTool, stateFp(), !lastToolFailed && !unverifiedNote)
+      loopPressure = eventInterrupted ? loopPressure : Math.max(failStreak, coarseFail - 1, errSigStreak, stallCount - 1, ppCycles >= 2 ? 3 : 0, cyc.reps >= 2 ? 3 : 0, noProgressVerdict(noProgressStreak) === 'warn' ? 3 : 0)
       toolStartedAt = 0
       if (taskLike) saveCheckpoint(out.tool + ': ' + result + (eventInterrupted ? '（被世界事件打断，可能未完成，续跑先核实）' : ''))
       if (token !== taskToken) { log('[AI] 任务已被中断/断线，进度已存检查点，旧循环退出'); return }
@@ -2787,6 +2811,14 @@ async function agentLoop(bot, from, text) {
         recordJournal('卡住停下', reply); currentTask = ''; clearCheckpoint()
         return
       }
+      if (noProgressVerdict(noProgressStreak) === 'stop') { // 换着工具做 10 步世界状态纹丝不动：停下汇报，不无限烧 API（见 noProgressStep）
+        const reply = '我卡住了：换着方法做了 ' + noProgressStreak + ' 步，但位置和背包一点没变，先停下避免空转，你看看要不要换个方法。'
+        history.push({ role: 'assistant', content: reply })
+        log(C.blue + '[回复] ' + reply + C.reset)
+        sayChat(bot, reply)
+        recordJournal('卡住停下', reply); currentTask = ''; clearCheckpoint()
+        return
+      }
       if (errSigStreak >= 3) { // 同工具同错误连败 3 次（换参数也没用）：停下汇报，不无限重规划烧 API
         const reply = '我卡住了：' + out.tool + ' 换着参数试了 ' + errSigStreak + ' 次都是同一个错误（' + lastFailure + '），先停下，你看看是不是缺工具/前置条件没满足。'
         history.push({ role: 'assistant', content: reply })
@@ -2796,7 +2828,7 @@ async function agentLoop(bot, from, text) {
         return
       }
       const blockChanges = drainBlockChanges(bot)
-      history.push({ role: 'user', content: '[工具结果] ' + result + (blockChanges ? '\n[身边方块变化] ' + blockChanges + '（净变化：放/挖被服务器回滚、门状态、水火蔓延都看这里，与工具结果矛盾时以变化为准）' : '') + (eventInterrupted ? '（执行期间发生世界事件打断：此结果可能未真正完成、状态已变，不要直接当成功，先按下一条事件和最新感知核实再继续；这不算工具本身失败）' : '') + (lastToolFailed ? recoveryHint(out.tool, out.args, result, Math.max(failStreak, coarseFail)) : '') + (unverifiedNote ? '\n[系统未验证] ' + unverifiedNote + (unverifiedStreak >= 2 ? '。同一获取动作已连着 ' + unverifiedStreak + ' 次没真拿到东西，严禁再用同一招：换位置/换目标/先腾背包或补前置，做不到就汇报卡点。' : '。') : '') + (errSigStreak === 2 ? '\n[系统] 同一工具已两次报同一个错误，换坐标/换参数没用：先补前置条件（缺工具就先合成、不可达就换区域）或换完全不同的工具，再失败一次我会停下汇报。' : '') + (failStreak >= 3 ? '\n[系统] 同一操作已连败 ' + failStreak + ' 次，禁止原样重试：换工具/换参数/先感知确认，做不到就汇报卡点。' : '') + (coarseFail >= 4 && failStreak < 3 ? '\n[系统] 同类动作 ' + out.tool + ' 已连败 ' + coarseFail + ' 次，不要只微调坐标/参数继续试：换工具、换区域或先感知确认，做不到就汇报卡点。' : '') + (ppCycles === 2 ? '\n[系统] 你正在两个动作之间来回往返（A-B-A-B）且背包零收益，属于往返死循环：严禁继续这两个动作，立刻换全新方向/目标或完全不同的工具打破循环。' : '') + (cyc.reps === 2 ? '\n[系统] 你正在重复同一组 ' + cyc.len + ' 步动作（已 ' + cyc.reps + ' 轮）且背包毫无进展，属于多步死循环：严禁再按这个顺序做，立刻换全新目标/区域或完全不同的工具打破循环，再重复一轮我会停下汇报。' : '') + (stallCount >= 3 ? '\n[系统] 你已在世界状态不变的情况下重复同一动作 ' + stallCount + ' 次，属于原地打转：立刻换工具/换目标/先感知，做不到就汇报卡点，不要再重复。' : '') + (pollingVerdict(pollStreak) === 'warn' ? '\n[系统] 你已连续 ' + pollStreak + ' 步只等待/查状态：等的东西好了就立刻做下一步真动作，还没好就说明在等什么；再轮询下去我会停下汇报。' : '') })
+      history.push({ role: 'user', content: '[工具结果] ' + result + (blockChanges ? '\n[身边方块变化] ' + blockChanges + '（净变化：放/挖被服务器回滚、门状态、水火蔓延都看这里，与工具结果矛盾时以变化为准）' : '') + (eventInterrupted ? '（执行期间发生世界事件打断：此结果可能未真正完成、状态已变，不要直接当成功，先按下一条事件和最新感知核实再继续；这不算工具本身失败）' : '') + (lastToolFailed ? recoveryHint(out.tool, out.args, result, Math.max(failStreak, coarseFail)) : '') + (unverifiedNote ? '\n[系统未验证] ' + unverifiedNote + (unverifiedStreak >= 2 ? '。同一获取动作已连着 ' + unverifiedStreak + ' 次没真拿到东西，严禁再用同一招：换位置/换目标/先腾背包或补前置，做不到就汇报卡点。' : '。') : '') + (errSigStreak === 2 ? '\n[系统] 同一工具已两次报同一个错误，换坐标/换参数没用：先补前置条件（缺工具就先合成、不可达就换区域）或换完全不同的工具，再失败一次我会停下汇报。' : '') + (failStreak >= 3 ? '\n[系统] 同一操作已连败 ' + failStreak + ' 次，禁止原样重试：换工具/换参数/先感知确认，做不到就汇报卡点。' : '') + (coarseFail >= 4 && failStreak < 3 ? '\n[系统] 同类动作 ' + out.tool + ' 已连败 ' + coarseFail + ' 次，不要只微调坐标/参数继续试：换工具、换区域或先感知确认，做不到就汇报卡点。' : '') + (ppCycles === 2 ? '\n[系统] 你正在两个动作之间来回往返（A-B-A-B）且背包零收益，属于往返死循环：严禁继续这两个动作，立刻换全新方向/目标或完全不同的工具打破循环。' : '') + (cyc.reps === 2 ? '\n[系统] 你正在重复同一组 ' + cyc.len + ' 步动作（已 ' + cyc.reps + ' 轮）且背包毫无进展，属于多步死循环：严禁再按这个顺序做，立刻换全新目标/区域或完全不同的工具打破循环，再重复一轮我会停下汇报。' : '') + (stallCount >= 3 ? '\n[系统] 你已在世界状态不变的情况下重复同一动作 ' + stallCount + ' 次，属于原地打转：立刻换工具/换目标/先感知，做不到就汇报卡点，不要再重复。' : '') + (pollingVerdict(pollStreak) === 'warn' ? '\n[系统] 你已连续 ' + pollStreak + ' 步只等待/查状态：等的东西好了就立刻做下一步真动作，还没好就说明在等什么；再轮询下去我会停下汇报。' : '') + (noProgressVerdict(noProgressStreak) === 'warn' ? '\n[系统] 你已连续 ' + noProgressStreak + ' 步没让位置或背包有任何变化（换工具也不算进展）：立刻做能真正改变状态的动作（走远换区域、先补前置、真挖真捡），做不到就汇报卡点；再这样空转我会停下汇报。' : '') })
       await compressIfNeeded()
     }
     log(C.blue + '[回复] 这事有点复杂，我先做到这，你看看还差啥' + C.reset)
