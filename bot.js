@@ -2131,6 +2131,34 @@ function parseModelOutput(raw) {
   return { reply: text, done: true }
 }
 
+// 着火逃生反射（吸收 aeromechanic000/minecraft-ai-python cerebellum.py 的
+// escape_fire EMERGENCY 规则：is_on_fire 或脚下 fire/lava 立刻打断一切先脱离）：
+// 旧逻辑只有空闲时在熔岩里才逃生，长任务中着火/踩营火/岩浆块只是每下小额掉血，
+// 大掉血打断和残血守卫都要等血掉够多才触发，期间 mine/goto 还在火里继续烧，
+// 任务没做完人先烧死。现在确定性判定着火状态：任务中先打断当前工具（任务与
+// 检查点保留），步间/空闲反射优先去 16 格内最近的水里灭火，没有水就远离火源；
+// 8 秒冷却防每 tick 重复打断。已在水里不触发（灭火中）。
+function fireEscapeReason(onFire, feetName, belowName) { // 纯函数
+  if (feetName === 'water' || feetName === 'bubble_column') return ''
+  if (feetName === 'lava' || feetName === 'flowing_lava') return '站在熔岩里'
+  if (feetName === 'fire' || feetName === 'soul_fire') return '站在火里'
+  if (feetName === 'campfire' || feetName === 'soul_campfire') return '踩在营火上'
+  if (belowName === 'magma_block') return '站在岩浆块上烫伤'
+  if (onFire) return '身上着火了'
+  return ''
+}
+function currentFireReason(bot) {
+  try {
+    const pos = bot.entity.position
+    return fireEscapeReason(!!bot.entity.onFire, bot.blockAt(pos)?.name || '', bot.blockAt(pos.offset(0, -1, 0))?.name || '')
+  } catch { return '' }
+}
+async function escapeFire(bot) {
+  const waterId = bot.registry?.blocksByName?.water?.id
+  const water = waterId ? bot.findBlock({ matching: waterId, maxDistance: 16 }) : null
+  if (water) { await gotoNear(bot, water.position, 1); return '已去水里灭火' }
+  return tools.move_away(bot, { distance: 8 })
+}
 // 生存反射（吸收 minecraft-for-astra 的 reflex + Cairn 确定性生存层）：
 // LLM 一步要几秒，苦力怕/低血等不起。长任务每步之间先做确定性检查，不打断正在执行的工具：
 // 苦力怕贴近只退开绝不近战（旧逻辑会走过去砍它引爆）；血<=6 或饥饿<=6 先吃再继续，
@@ -2138,6 +2166,8 @@ function parseModelOutput(raw) {
 async function survivalReflex(bot) {
   try {
     if (!bot.entity) return ''
+    const fire = currentFireReason(bot)
+    if (fire) { log('[自主] ' + fire + '，先灭火逃生'); bot._fireEscapeAt = Date.now(); const r = await runReflexTool(bot, 'flee', () => escapeFire(bot)).catch(() => ''); return fire + '，' + (r || '已尝试脱离火源') + '，先确认血量再继续，' }
     const creeper = Object.values(bot.entities).find(e => e && e.name === 'creeper' && e.position && e.position.distanceTo(bot.entity.position) <= 6)
     if (creeper) { log('[自主] 苦力怕贴近，退开不近战'); const fr = await runReflexTool(bot, 'flee', () => tools.flee(bot)).catch(() => ''); return fr ? '苦力怕贴近已退开，' : '' }
     if ((bot.health <= 6 && bot.food < 18) || bot.food <= 6) {
@@ -2939,8 +2969,12 @@ function start() {
       try {
         // Mindcraft modes 吸收：防溺水/熔岩逃生/自卫反击
         if (bot.oxygenLevel !== undefined && bot.oxygenLevel < 10) { bot.setControlState('jump', true); setTimeout(() => bot.setControlState('jump', false), 800) }
-        const inLava = bot.blockAt(bot.entity.position)?.name === 'lava'
-        if (inLava && !agentRunning) { log('[自主] 在熔岩里，逃生'); await runReflexTool(bot, 'move_away', () => tools.move_away(bot, { distance: 12 })).catch(() => {}) }
+        const fireReason = currentFireReason(bot)
+        if (fireReason && Date.now() - (bot._fireEscapeAt || 0) > 8000) {
+          bot._fireEscapeAt = Date.now()
+          if (agentRunning && bot._currentTool && !['flee', 'move_away'].includes(bot._currentTool)) interruptForWorldEvent(bot, 'fire', fireReason + '，先脱离火源/找水灭火再继续原任务')
+          else if (!agentRunning) { log('[自主] ' + fireReason + '，逃生灭火'); await runReflexTool(bot, 'flee', () => escapeFire(bot)).catch(() => {}) }
+        }
         const attacker = nearestHostile(bot, 4)
         if (attacker && attacker.name === 'creeper' && !agentRunning) await runReflexTool(bot, 'flee', () => tools.flee(bot)).catch(() => {}) // 苦力怕不近战
         else if (attacker && bot.health < 16 && !agentRunning) await runReflexTool(bot, 'attack_nearest', () => tools.attack_nearest(bot)).catch(() => {})
