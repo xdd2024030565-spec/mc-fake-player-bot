@@ -227,6 +227,7 @@ function loadMemoryFile(p) { // 主文件坏了回退 .bak；都坏返回 null
   }
   return null
 }
+const CHEST_LEDGER_CAP = 20 // 必须在读 memory.json 前定义，sanitizeChestLedger 读盘时就用（2027-01-01 InstaBox 实测 TDZ 崩启动）
 let longFacts = [], savedSummary = '', savedHistory = [], taskCheckpoint = null, taskJournal = [], dangerCells = [], chestLedger = []
 {
   const loaded = loadMemoryFile(memPath)
@@ -279,7 +280,6 @@ function recordJournal(outcome, summary) {
 // 长任务/重启后找材料只能逐个箱子乱翻或重新采集。现在每次开箱/存取
 // 复验都把全量内容落盘 memory.json（上限20箱），感知带最近3箱摘要，
 // 取物在近箱扑空时报错直接指路账本里记着该物品的箱子坐标。
-const CHEST_LEDGER_CAP = 20
 function aggregateChestItems(items) { // 纯函数：同名合并、去零、按数量降序
   const map = new Map()
   for (const i of (Array.isArray(items) ? items : [])) if (i && i.name && i.count > 0) map.set(i.name, (map.get(i.name) || 0) + i.count)
