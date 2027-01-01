@@ -1673,7 +1673,12 @@ const tools = {
       const block = bot.blockAt(spot)
       if (block && bot.canDigBlock(block)) {
         try {
-          await equipBestTool(bot, block); await bot.dig(block); done++; fails = 0; if (agentRunning) setStatus('挖矿 ' + done + '/' + count + ' ' + a.block)
+          await equipBestTool(bot, block); await bot.dig(block)
+          // 挖后回读：领地保护会回滚方块（2027-01-01 rempolon 实测同一块
+          // 原木挖 3 次都在、无掉落物），还在就当挖不动换一块，不假报挖了。
+          await new Promise(r => setTimeout(r, 350))
+          if (bot.blockAt(spot)?.name === block.name) throw new Error('protected')
+          done++; fails = 0; if (agentRunning) setStatus('挖矿 ' + done + '/' + count + ' ' + a.block)
           // 挖完走过去捡掉落物（2026-12-31 rempolon 野外实测：站 3 格外挖掉
           // 3 个原木，掉落物全留在树下没进背包，验收 0/3；2027-01-01 复测：
           // 朝树干位置寻路 GoalNear(1) 会挂住——目标在树里面不可达）。
