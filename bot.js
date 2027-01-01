@@ -1736,13 +1736,12 @@ const tools = {
           // 直走贴近（不寻路），停留等拾取延迟，再继续下一块。
           await new Promise(r => setTimeout(r, 400))
           const drop = Object.values(bot.entities).find(e => e && e.name === 'item' && e.position && e.position.distanceTo(spot) <= 6)
-          if (drop) await gotoNear(bot, drop.position, 0).catch(() => {})
-          else {
-            await bot.lookAt(spot.offset(0.5, 0.5, 0.5), true).catch(() => {})
-            bot.setControlState('forward', true); bot.setControlState('jump', true)
-            await new Promise(r => setTimeout(r, 1200))
-            bot.setControlState('forward', false); bot.setControlState('jump', false)
-          }
+          const target = drop ? drop.position : spot.offset(0.5, 0.5, 0.5)
+          await gotoNear(bot, target, 1).catch(() => {})
+          await bot.lookAt(target, true).catch(() => {})
+          bot.setControlState('forward', true); bot.setControlState('jump', true)
+          await new Promise(r => setTimeout(r, 1200))
+          bot.setControlState('forward', false); bot.setControlState('jump', false)
           await new Promise(r => setTimeout(r, 700))
         }
         catch { dead.add(keyOf(spot)); fails++; i-- } // 挖失败不占名额，换一块
