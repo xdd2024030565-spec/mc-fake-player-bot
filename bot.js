@@ -1011,6 +1011,42 @@ function trackOwnAir(bot) {
   bot.on('respawn', resetAir)
   bot.on('death', resetAir)
 }
+// 呼吸反射（吸收 Mrjoulin/minecraft-agents src/body/breath.ts）：旧防溺水
+// 只在 5 秒自主 tick 里氧气<10 时跳 800ms 就松手——跳一下浮半格又沉回去，
+// 下一 tick 前氧气可能已见底开始掉血，且定时松手会误关 pathfinder 自己
+// 按的跳跃（爬出水面/上台阶全靠它）。现在 physicsTick 持续判定：头部格
+// （脚上 1 格与眼高 1.62 格）在含水方块里（water/气泡柱/海草/含水方块，
+// 名字不是 water 也算）或氧气≤15 就算头在水下，持续按住跳跃托头出水，
+// 只松自己按的那次。适配：工具执行中可能是有意下潜（捡水下掉落/挖水下
+// 矿），氧气>8 不抢方向盘，≤8（约剩 6 秒）才强制上浮保命；无工具时
+// 头一入水就上浮，不存在有意下潜。
+// breath-begin
+const WATER_FILLED = /^(water|flowing_water|bubble_column|kelp|kelp_plant|seagrass|tall_seagrass)$/
+function headUnderwater(cells, air) { // 纯函数
+  if (typeof air === 'number' && air <= 15) return true
+  return (cells || []).some(c => c && (WATER_FILLED.test(c.name || '') || c.isWaterlogged === true))
+}
+function breathHold(submerged, air, toolRunning) { // 纯函数：是否按住跳跃上浮
+  if (!submerged) return false
+  if (!toolRunning) return true
+  return typeof air === 'number' && air <= 8
+}
+// breath-end
+function installBreathReflex(bot) {
+  let holding = false
+  bot.on('physicsTick', () => {
+    try {
+      const e = bot.entity
+      if (!e || !e.position || !(bot.health > 0)) { if (holding) { holding = false; bot.setControlState('jump', false) } return }
+      const at = e.position
+      const cells = [1, 1.62].map(h => bot.blockAt(at.offset(0, h, 0)))
+      const hold = breathHold(headUnderwater(cells, bot.oxygenLevel), bot.oxygenLevel, !!bot._currentTool)
+      if (hold) bot.setControlState('jump', true)
+      else if (holding) bot.setControlState('jump', false) // 只松自己按的，不碰 pathfinder 的跳跃
+      holding = hold
+    } catch {}
+  })
+}
 // 伤害来源追踪（吸收 yc-software/minecraft-agent-harness src/body/hurt-cause.js
 // installDamageTypes）：旧逻辑掉血/死亡事件只报血量数字，模型分不清是岩浆、
 // 摔落、饥饿还是被怪打，只能猜——猜错就原地吃东西被岩浆烧死、或对着饥饿
@@ -3118,6 +3154,7 @@ function start() {
   currentBot = bot
   bot.loadPlugin(pathfinder)
   trackOwnAir(bot) // 插件监听之后修正氧气，防附近生物的 air_supply 覆盖自己的
+  installBreathReflex(bot) // 头入水持续按跳上浮，工具下潜氧气≤8 才抢
   trackDamageCause(bot) // 记录伤害来源，掉血/死亡事件带原因给模型
   installPositionGuard(bot) // 坐标 NaN 就地修复，防击退污染后长任务冻结
   wrapMovementTickEnd(bot) // 移动包后补 tick_end，防新版服务端限流踢人
@@ -3186,8 +3223,7 @@ function start() {
       if (!bot.entity) return
       tick++
       try {
-        // Mindcraft modes 吸收：防溺水/熔岩逃生/自卫反击
-        if (bot.oxygenLevel !== undefined && bot.oxygenLevel < 10) { bot.setControlState('jump', true); setTimeout(() => bot.setControlState('jump', false), 800) }
+        // 防溺水已改 physicsTick 呼吸反射（installBreathReflex），这里不再定时跳跃误关 pathfinder 的跳
         const fireReason = currentFireReason(bot)
         if (fireReason && Date.now() - (bot._fireEscapeAt || 0) > 8000) {
           bot._fireEscapeAt = Date.now()
