@@ -1,6 +1,6 @@
 const fs=require('fs');const mineflayer=require('mineflayer');const {pathfinder,goals}=require('mineflayer-pathfinder')
 const PW=(fs.existsSync('.test-account-notty.txt')?fs.readFileSync('.test-account-notty.txt','utf8').trim():(fs.writeFileSync('.test-account-notty.txt',require('crypto').randomBytes(12).toString('hex')),fs.readFileSync('.test-account-notty.txt','utf8').trim()))
-const bot=mineflayer.createBot({host:'play.nottysmp.fun',port:25565,username:'PorterFakeTest2',auth:'offline',version:false})
+const bot=mineflayer.createBot({host:'play.nottysmp.fun',port:25565,username:'PorterFakeTest3',auth:'offline',version:false})
 bot.loadPlugin(pathfinder)
 let sent=false;const sleep=ms=>new Promise(r=>setTimeout(r,ms))
 bot.on('message',m=>{const t=m.toString();if(/register|login/.test(t)&&!sent){sent=true;setTimeout(()=>bot.chat(t.includes('register')?'/register '+PW+' '+PW:'/login '+PW),500)}else if(/rtp|wild|teleport|unknown|survival|claim/i.test(t))console.log('MSG',t.slice(0,180))})
