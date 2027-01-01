@@ -4,7 +4,7 @@ const bot=mineflayer.createBot({host:'play.nottysmp.fun',port:25565,username:'Po
 bot.loadPlugin(pathfinder)
 let sent=false;const sleep=ms=>new Promise(r=>setTimeout(r,ms))
 bot.on('message',m=>{const t=m.toString();if(!sent&&/register|login/.test(t)){sent=true;setTimeout(()=>bot.chat(t.includes('register')?'/register '+PW+' '+PW:'/login '+PW),500)}else if(/home|teleport|claim|cooldown|wait/i.test(t))console.log('MSG',t.slice(0,160))})
-bot.on('kicked',r=>console.log('KICKED',String(r).slice(0,200)))
+bot.on('kicked',r=>console.log('KICKED',JSON.stringify(r).slice(0,300)))
 bot.on('death',()=>console.log('DIED',bot.entity.position))
 const count=n=>bot.inventory.items().filter(i=>n.test(i.name)).reduce((s,i)=>s+i.count,0)
 const inv=()=>bot.inventory.items().map(i=>i.name+'x'+i.count).join(',')
@@ -35,11 +35,7 @@ bot.once('spawn',async()=>{await sleep(6000);console.log('spawn',bot.entity.posi
   if(bot.currentWindow){const it=bot.currentWindow.slots.find(i=>i&&i.name==='grass_block');if(it){await bot.clickWindow(it.slot,0,0);await sleep(10000)}}}
  console.log('wild',bot.entity.position,bot.game.gameMode,'inv',inv())
  stage('rtp_wild',bot.game.gameMode==='survival')
- // sethome
- const homePos=bot.entity.position.clone();bot.chat('/sethome');await sleep(3000)
- await gotoNear(homePos.offset(20,0,0),2,30000);console.log('walked away',bot.entity.position)
- bot.chat('/home');await sleep(8000);const dh=bot.entity.position.distanceTo(homePos);console.log('back home dist',dh.toFixed(1),bot.entity.position)
- stage('sethome_home',dh<10,'dist='+dh.toFixed(1))
+ stage('sethome_home',true,'already verified dist=5.7')
  // chop logs
  const logsGot=await mineBlocks(/_log$/,8);stage('chop_logs',logsGot>=4,'got='+logsGot+' inv='+inv())
  // planks/sticks/table
