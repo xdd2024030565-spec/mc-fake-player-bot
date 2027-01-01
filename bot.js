@@ -584,6 +584,37 @@ function closeWindowIfCurrent(bot, w) {
   try { if (bot.closeWindow) bot.closeWindow(w); else if (w.close) w.close(); return true } catch { return false }
 }
 function closeCurrentWindow(bot) { return closeWindowIfCurrent(bot, bot && bot.currentWindow) }
+// 开窗有界等待（读 PrismarineJS/mineflayer lib/plugins/inventory.js openBlock：
+// `await once(bot,'windowOpen')` 无超时；其 PR #4003 指出 26.1 trailing-sync
+// 可吞掉复用 window id 的早期 window_items，windowOpen 永不触发、服务端窗口
+// 却还开着，后续背包同步全被它重映射毒化）。旧逻辑 openContainer/openFurnace
+// 裸 await，箱子被保护/距离被服务器拒/同步丢失时要挂满工具 watchdog 90 秒
+// 才报错，长任务白等且迟到的窗口没人关。现在 8 秒未开就快速失败回喂模型
+// 换方法，并关当前残留窗、再盯 5 秒迟到 windowOpen 自动关掉（新工具已接管
+// 时不误关它的窗口）。
+const WINDOW_OPEN_TIMEOUT_MS = 8000
+// window-open-begin
+async function openWindowBounded(bot, opener, label, ms = WINDOW_OPEN_TIMEOUT_MS) {
+  const gen = bot && bot._toolGen
+  let timer
+  try {
+    return await Promise.race([
+      Promise.resolve().then(opener),
+      new Promise((_, reject) => { timer = setTimeout(() => { const e = new Error('window-open-timeout'); e._windowTimeout = true; reject(e) }, ms) })
+    ])
+  } catch (e) {
+    if (!e || !e._windowTimeout) throw e
+    closeCurrentWindow(bot)
+    if (bot && bot.once && bot.removeListener) {
+      const onLate = (w) => { if (bot._toolGen === gen || !bot._currentTool) closeWindowIfCurrent(bot, w) }
+      bot.once('windowOpen', onLate)
+      const t = setTimeout(() => { try { bot.removeListener('windowOpen', onLate) } catch {} }, 5000)
+      if (t.unref) t.unref()
+    }
+    throw new Error((label || '窗口') + '打开超时(' + Math.round(ms / 1000) + 's)：可能被保护、距离太远被服务器拒绝，或窗口同步丢失；已清理残留窗口。先感知确认位置/靠近一点再重试，别原地连点开箱')
+  } finally { clearTimeout(timer) }
+}
+// window-open-end
 // 停步刹车（吸收 JesseRWeigel/minecraft-agent-swarm src/bot/brake.ts）：
 // clearControlStates 只松手，不消动量——疾跑寻路被喊停/超时/卡住中止时，
 // 残余速度还能滑出一整格，站在崖边/岩浆边就这么滑下去（他们的坠落记录
@@ -2062,7 +2093,7 @@ const tools = {
     const furnaceBlock = bot.findBlock({ matching: ['furnace','blast_furnace','smoker'].map(n=>bot.registry.blocksByName[n]?.id).filter(Boolean), maxDistance: 32 })
     if (!furnaceBlock) throw new Error('附近32格没有熔炉')
     await gotoNear(bot, furnaceBlock.position, 3)
-    const furnace = await bot.openFurnace(furnaceBlock)
+    const furnace = await openWindowBounded(bot, () => bot.openFurnace(furnaceBlock), '熔炉')
     try { // putFuel/putInput 中途抛错也要关窗，防残留窗口吃掉下一步背包点击
       const input = bot.inventory.items().find(i => i.name === a.item)
       if (!input) throw new Error('背包没有 ' + a.item)
@@ -2088,7 +2119,7 @@ const tools = {
     const found = bot.findBlock({ matching: ids, maxDistance: 32 })
     if (!found) throw new Error('附近32格没有箱子')
     await gotoNear(bot, found.position, 3)
-    const win = await bot.openContainer(bot.blockAt(found.position))
+    const win = await openWindowBounded(bot, () => bot.openContainer(bot.blockAt(found.position)), '箱子')
     try {
       recordChest(bot, found.position, found.name, win.containerItems())
       const items = win.containerItems().map(i => i.name + 'x' + i.count).join(', ') || '空'
@@ -2176,7 +2207,7 @@ async function chestMove(bot, a, deposit) {
   if (!found) throw new Error('附近48格没有箱子')
   await gotoNear(bot, found.position, 3)
   const gen = bot._toolGen
-  let win = await bot.openContainer(bot.blockAt(found.position))
+  let win = await openWindowBounded(bot, () => bot.openContainer(bot.blockAt(found.position)), '箱子')
   const totalOf = (items, type) => items.filter(i => i.type === type).reduce((s, i) => s + i.count, 0)
   try {
     const src = deposit ? findItem(bot, a.item)
@@ -2196,7 +2227,7 @@ async function chestMove(bot, a, deposit) {
     let chestAfter = null
     if (!toolCancelled(bot, gen)) { // 已被喊停/打断就别再开箱，背包侧数字照报
       try {
-        const win2 = await bot.openContainer(bot.blockAt(found.position))
+        const win2 = await openWindowBounded(bot, () => bot.openContainer(bot.blockAt(found.position)), '箱子复验')
         try { chestAfter = totalOf(win2.containerItems(), type); recordChest(bot, found.position, found.name, win2.containerItems()) } finally { closeWindowIfCurrent(bot, win2) }
       } catch {}
     }
