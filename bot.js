@@ -228,15 +228,50 @@ function loadMemoryFile(p) { // 主文件坏了回退 .bak；都坏返回 null
   return null
 }
 const CHEST_LEDGER_CAP = 20 // 必须在读 memory.json 前定义，sanitizeChestLedger 读盘时就用（2027-01-01 InstaBox 实测 TDZ 崩启动）
-let longFacts = [], savedSummary = '', savedHistory = [], taskCheckpoint = null, taskJournal = [], dangerCells = [], chestLedger = []
+// 工具可靠性账本（吸收 qworp11/minecraft-ai-player src/memory/Memory.js 的
+// actionStats + retiredActions：每工具成功/失败计数落盘，失败>=8 且成功率
+// <10% 的动作被退役、强制换战术）。适配：本 bot 的连败守卫都是单任务内存
+// 态，重启/重发任务就清零，某个工具在当前环境注定失败（如缺前置、被领地
+// 挡）时每轮长任务都要先撞满连败才停。现计数跨重启落盘 memory.json，
+// 近期极不可靠的工具写进 systemPrompt 预警，先补前置/换方法再用；不硬禁
+// （有时是唯一途径），且计数带衰减：闲置>3天或总量>=40 时先减半再记，
+// 代码修好/环境变了不会被旧账永久判死刑（qworp 原版无衰减）。
+function sanitizeToolStats(raw) { // 纯函数：读盘清洗
+  const out = {}
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out
+  for (const [k, v] of Object.entries(raw).slice(0, 40)) {
+    if (!/^[a-z_]+$/.test(k) || !v || typeof v !== 'object') continue
+    const clamp = n => Math.max(0, Math.min(60, Math.floor(Number(n) || 0)))
+    out[k] = { ok: clamp(v.ok), fail: clamp(v.fail), at: Number(v.at) || 0, why: String(v.why || '').slice(0, 80) }
+  }
+  return out
+}
+function recordToolStat(stats, name, ok, why, now = Date.now()) { // 纯函数：返回新账本
+  const next = { ...(stats || {}) }
+  const prev = next[name] || { ok: 0, fail: 0, at: 0, why: '' }
+  let { ok: okN, fail: failN } = prev
+  if ((prev.at && now - prev.at > 3 * 86400000) || okN + failN >= 40) { okN = Math.floor(okN / 2); failN = Math.floor(failN / 2) }
+  if (ok) okN++; else failN++
+  next[name] = { ok: okN, fail: failN, at: now, why: ok ? prev.why : String(why || '').replace(/^失败:\s*/, '').slice(0, 80) }
+  return next
+}
+function unreliableToolsText(stats, now = Date.now()) { // 纯函数：近期极不可靠工具预警行，''=无
+  const rows = Object.entries(stats || {})
+    .filter(([, v]) => v.fail >= 8 && v.ok / Math.max(1, v.ok + v.fail) < 0.15 && now - (v.at || 0) < 7 * 86400000)
+    .sort((a, b) => b[1].fail - a[1].fail).slice(0, 3)
+  if (!rows.length) return ''
+  return '\n工具可靠性预警（跨重启历史：这些工具近期几乎总是失败，先补前置条件/换区域/换方法再考虑用它，严禁原样参数反复试）：\n- ' +
+    rows.map(([k, v]) => k + ' 成功' + v.ok + '/失败' + v.fail + (v.why ? '，最近失败：' + v.why : '')).join('\n- ')
+}
+let longFacts = [], savedSummary = '', savedHistory = [], taskCheckpoint = null, taskJournal = [], dangerCells = [], chestLedger = [], toolStats = {}
 {
   const loaded = loadMemoryFile(memPath)
   if (loaded) {
     if (loaded.fromBak) log('[记忆] memory.json 已损坏，已从 memory.json.bak 恢复记忆与任务检查点')
-    longFacts = loaded.m.facts || []; savedSummary = loaded.m.summary || ''; savedHistory = loaded.m.history || []; taskCheckpoint = loaded.m.checkpoint || null; taskJournal = Array.isArray(loaded.m.journal) ? loaded.m.journal.slice(-30) : []; dangerCells = Array.isArray(loaded.m.dangerCells) ? loaded.m.dangerCells.slice(-40) : []; chestLedger = sanitizeChestLedger(loaded.m.chestLedger)
+    longFacts = loaded.m.facts || []; savedSummary = loaded.m.summary || ''; savedHistory = loaded.m.history || []; taskCheckpoint = loaded.m.checkpoint || null; taskJournal = Array.isArray(loaded.m.journal) ? loaded.m.journal.slice(-30) : []; dangerCells = Array.isArray(loaded.m.dangerCells) ? loaded.m.dangerCells.slice(-40) : []; chestLedger = sanitizeChestLedger(loaded.m.chestLedger); toolStats = sanitizeToolStats(loaded.m.toolStats)
   }
 }
-function saveFacts() { try { atomicWriteJson(memPath, { facts: longFacts, summary: typeof summary !== 'undefined' ? summary : savedSummary, history: (typeof history !== 'undefined' ? history : savedHistory).slice(-30), checkpoint: taskCheckpoint, journal: taskJournal.slice(-30), dangerCells, chestLedger }) } catch (e) { log('记忆保存失败:', e.message) } }
+function saveFacts() { try { atomicWriteJson(memPath, { facts: longFacts, summary: typeof summary !== 'undefined' ? summary : savedSummary, history: (typeof history !== 'undefined' ? history : savedHistory).slice(-30), checkpoint: taskCheckpoint, journal: taskJournal.slice(-30), dangerCells, chestLedger, toolStats }) } catch (e) { log('记忆保存失败:', e.message) } }
 // 任务检查点（吸收 CaYa TaskQueue 被打断后重新入队 + ADAM checkpoint）：长任务每步落盘，
 // 断线/重启后凭检查点自动续跑，不再一断线就把任务丢了。完成/喊停/卡死停下时清除。
 let taskGoal = null // 当前任务的可验收目标（见 parseGoal），随检查点落盘，续跑不丢基准
@@ -2301,6 +2336,7 @@ function systemPrompt() {
     (summary ? '\n对话摘要: ' + summary : '') +
     (taskJournal.length ? '\n最近任务记录（新任务先看：失败/卡住过的不要原样重蹈，先换方法或补前置）：\n- ' + recentJournalText(taskJournal) : '') +
     journalExperienceText(taskJournal) +
+    unreliableToolsText(toolStats) +
     setbackText()
 }
 
@@ -2915,6 +2951,7 @@ async function agentLoop(bot, from, text) {
       if (!eventInterrupted && !STALE_EXEMPT.has(out.tool) && !isPollingTool(out.tool)) {
         recordEpisodeOutcome(out.tool, out.args, !result.startsWith('失败:') && !unverifiedNote, episodeContext(bot), unverifiedNote || result)
         recordSetback(out.tool, out.args, !result.startsWith('失败:') && !unverifiedNote, unverifiedNote || result)
+        toolStats = recordToolStat(toolStats, out.tool, !result.startsWith('失败:') && !unverifiedNote, unverifiedNote || result) // 跨重启可靠性账本，随检查点落盘
         episodeRefusals = 0 // 真执行了一步，拒绝计数清零
       }
       lastToolFailed = result.startsWith('失败:') && !eventInterrupted
