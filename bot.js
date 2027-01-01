@@ -1553,6 +1553,25 @@ async function microEscape(bot, gen) {
   } finally { try { bot.clearControlStates() } catch {} }
   return escapeDisplaced(start, bot.entity?.position)
 }
+// 方向型目标不带高度（吸收 howard-bear/mineflayer docs/11-goal-y-trap.md
+// 实测：explore 成功率 35%→62~100%）：flee/explore/move_away 的目标是
+// 「朝某方向走 N 格」，y 只是借用当前高度。GoalNear 是三维的，等于要求
+// 目的地地面高度和现在一样（±range），丘陵地形上目标本身不存在，A*
+// 找不到解就超时/走几步放弃——逃跑在山坡上同理逃不掉。方向型目标改
+// GoalNearXZ 只算水平距离，到达复验/停滞判定也按水平距离量；坐标型
+// 目标（goto/方块/掉落物）y 是真目标，保持 GoalNear 三维。
+// nav-goal-begin
+function navDistance(p, pos, xzOnly) { // 纯函数
+  if (!p || !pos) return Infinity
+  const dx = p.x - pos.x, dz = p.z - pos.z
+  if (xzOnly) return Math.hypot(dx, dz)
+  const dy = p.y - pos.y
+  return Math.hypot(dx, dy, dz)
+}
+function navGoalFor(goals, pos, r, xzOnly) { // 纯函数（goals 注入便于测）
+  return xzOnly ? new goals.GoalNearXZ(pos.x, pos.z, r) : new goals.GoalNear(pos.x, pos.y, pos.z, r)
+}
+// nav-goal-end
 async function gotoNear(bot, pos, range, opts) {
   if (agentRunning) setStatus('寻路中')
   // 进展感知寻路（吸收 MC-CIV 的 thinkTimeout + 无进展放弃）：不可达/被堵目标
@@ -1567,7 +1586,8 @@ async function gotoNear(bot, pos, range, opts) {
   const gen = bot._toolGen
   bot._edgeStop = null
   bot._lagStop = null // 本次寻路开始前的旧卡顿标记不算数，只认寻路期间新发生的
-  const dist = () => bot.entity ? bot.entity.position.distanceTo(pos) : Infinity
+  const xzOnly = !!(opts && opts.xzOnly)
+  const dist = () => bot.entity ? navDistance(bot.entity.position, pos, xzOnly) : Infinity
   const remembered = dist() > r + 2 ? recentUnreachable(pos, bot.entity?.position) : null
   if (remembered) throw new Error('这个地点约10分钟内刚寻路失败过（' + remembered.reason + '），已记住不再重复走同一条死路；换个目标，或先走到16格外的另一个方向再接近，或等几分钟再试')
   const heapRatio = heapTooHigh()
@@ -1614,7 +1634,7 @@ async function gotoNear(bot, pos, range, opts) {
         }
       }, 1000)
     })
-    const nav = bot.pathfinder.goto(new goals.GoalNear(pos.x, pos.y, pos.z, r))
+    const nav = bot.pathfinder.goto(navGoalFor(goals, pos, r, xzOnly))
     nav.catch(() => {}) // 无进展放弃后 goto 的迟到拒绝不算未处理异常
     try {
       await Promise.race([nav, stuck])
@@ -1841,7 +1861,7 @@ const tools = {
     const p = bot.entity.position
     let dx = 16, dz = 0
     if (h) { const vx = p.x - h.position.x, vz = p.z - h.position.z; const len = Math.hypot(vx, vz) || 1; dx = vx / len * 16; dz = vz / len * 16 }
-    await gotoNear(bot, new Vec3(p.x + dx, p.y, p.z + dz), 2, { allowLowHealth: true }).catch(() => {})
+    await gotoNear(bot, new Vec3(p.x + dx, p.y, p.z + dz), 2, { allowLowHealth: true, xzOnly: true }).catch(() => {})
     return '已逃离到 ' + Math.round(bot.entity.position.x) + ',' + Math.round(bot.entity.position.z)
   },
   async place_block(bot, a) {
@@ -2049,7 +2069,7 @@ const tools = {
       const ang = leg * Math.PI / 3
       const p = bot.entity.position
       if (agentRunning) setStatus('探索找 ' + a.block + ' 第' + (leg + 1) + '/6 段')
-      try { await gotoNear(bot, new Vec3(p.x + Math.cos(ang) * 24, p.y, p.z + Math.sin(ang) * 24), 3) }
+      try { await gotoNear(bot, new Vec3(p.x + Math.cos(ang) * 24, p.y, p.z + Math.sin(ang) * 24), 3, { xzOnly: true }) }
       catch (e) { if (toolCancelled(bot, gen)) throw e; failedLegs++ }
       const found = scan()
       if (found) return '探索第' + (leg + 1) + '段找到 ' + a.block + ' 在 ' + found.x + ',' + found.y + ',' + found.z + '（距你约 ' + Math.round(found.distanceTo(bot.entity.position)) + ' 格），现在 mine 它'
@@ -2059,7 +2079,7 @@ const tools = {
   async move_away(bot, a) {
     const dist = +(a.distance || 16); const p = bot.entity.position
     const ang = Math.random() * Math.PI * 2
-    await gotoNear(bot, new Vec3(p.x + Math.cos(ang) * dist, p.y, p.z + Math.sin(ang) * dist), 2)
+    await gotoNear(bot, new Vec3(p.x + Math.cos(ang) * dist, p.y, p.z + Math.sin(ang) * dist), 2, { xzOnly: true })
     return '已移动到别处'
   },
   async dig_down(bot, a) {
