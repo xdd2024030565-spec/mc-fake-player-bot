@@ -1727,6 +1727,22 @@ function makeCollectCounter(who, itemName, state) {
     } catch {}
   }
 }
+// 不可达连败早停（吸收 Luccama700/DragonRunner src/agent/library/no_way.js
+// noWayFromHere：原项目实测站在桥上 collect，40 个目标全无路，bot 在桥两端
+// 来回走 65 秒一无所获）：旧 mine 够不着要试满 5 处、collect_items 试满 20 件
+// 才返回，每处寻路白等十几秒，长任务大半耗在注定够不着的目标上。现在同一
+// 区域（32 格内）连续 3 个目标够不着且期间零收获，就判定「从这里够不着」
+// 立刻停并明说先到实地/换区域；中途有收获或走出 32 格则重新计数，不误杀
+// 正常换目标。纯函数便于本地 mock 测试。
+const NO_WAY_MOST = 3, NO_WAY_ROUND = 32
+function noWayFromHere(memo, me, gained) { // 纯函数：true=该早停
+  const far = memo.at ? Math.hypot(me.x - memo.at.x, me.y - memo.at.y, me.z - memo.at.z) : Infinity
+  if (!memo.count || gained > memo.gained || far > NO_WAY_ROUND) Object.assign(memo, { count: 0, at: { x: me.x, y: me.y, z: me.z }, gained })
+  return ++memo.count >= NO_WAY_MOST
+}
+function noWayText(kind, memo, me) { // 纯渲染
+  return '从这里都够不着：连续 ' + memo.count + ' 个' + kind + '在 (' + Math.floor(me.x) + ',' + Math.floor(me.y) + ',' + Math.floor(me.z) + ') 附近无路可达且一个没拿到，已提前停下不再逐个白试。先走到实地/地面或换个区域再收集，不要站在桥上、崖边或坑边硬够'
+}
 function deliveryVerdict(given, want) { // 纯函数
   if (given >= want && want > 0) return 'full'
   return given > 0 ? 'partial' : 'none'
@@ -1754,6 +1770,7 @@ const tools = {
     // 目标上反复重试是最常见的长任务死法）：够不着/挖不动的方块记下来换下一个，
     // 不再对同一块不可达的矿每轮白等 20s 寻路超时、循环 count 次才返回。
     const dead = new Set(); let fails = 0
+    const noWay = {}; let noWayStop = '' // 不可达连败早停（见 noWayFromHere）
     const keyOf = p => p.x + ',' + p.y + ',' + p.z
     const gen = bot._toolGen
     for (let i = 0; i < count && fails < 5; i++) {
@@ -1787,15 +1804,19 @@ const tools = {
           await new Promise(r => setTimeout(r, 700))
         }
         catch { dead.add(keyOf(spot)); fails++; i-- } // 挖失败不占名额，换一块
-      } else { dead.add(keyOf(spot)); fails++; i-- } // 够不着不占名额，换一块
+      } else { // 够不着不占名额，换一块；同区域连着 3 处够不着零收获就早停
+        dead.add(keyOf(spot)); fails++; i--
+        if (noWayFromHere(noWay, bot.entity.position, done)) { noWayStop = noWayText(a.block, noWay, bot.entity.position); break }
+      }
     }
-    if (!done) throw new Error('附近48格内没找到可挖的 ' + a.block + (dead.size ? '（试了 ' + dead.size + ' 处都够不着/挖不动，可能被堵或在悬崖/水下，换个位置再试）' : ''))
-    return '挖了 ' + done + ' 个 ' + a.block + (done < count && dead.size ? '（另有 ' + dead.size + ' 处够不着已跳过）' : '')
+    if (!done) throw new Error(noWayStop || ('附近48格内没找到可挖的 ' + a.block + (dead.size ? '（试了 ' + dead.size + ' 处都够不着/挖不动，可能被堵或在悬崖/水下，换个位置再试）' : '')))
+    return '挖了 ' + done + ' 个 ' + a.block + (noWayStop ? '；' + noWayStop : (done < count && dead.size ? '（另有 ' + dead.size + ' 处够不着已跳过）' : ''))
   },
   async collect_items(bot) {
     // 同 mine 的失败黑名单：够不着的掉落物（坑里/水下/墙后）只试一次就跳过，
     // 不再对同一件每轮白等 20s 寻路超时；没真走到跟前不算捡到。
     let n = 0; const tried = new Set()
+    const noWay = {}; let noWayStop = '' // 不可达连败早停（见 noWayFromHere）
     const gen = bot._toolGen
     for (let i = 0; i < 20; i++) {
       if (toolCancelled(bot, gen)) throw new Error('已取消（喊停/超时/世界事件），停止捡拾')
@@ -1804,7 +1825,9 @@ const tools = {
       tried.add(drop.id)
       await gotoNear(bot, drop.position, 0).catch(() => {})
       if (bot.entity.position.distanceTo(drop.position) <= 2) n++
+      else if (noWayFromHere(noWay, bot.entity.position, n)) { noWayStop = noWayText('掉落物', noWay, bot.entity.position); break }
     }
+    if (noWayStop) return (n ? '捡了附近 ' + n + ' 处掉落物；' : '') + noWayStop
     return n ? '捡了附近 ' + n + ' 处掉落物' : (tried.size ? '附近掉落物都够不着（可能在坑里/水下/墙后），已跳过' : '附近没有掉落物')
   },
   async craft(bot, a) {
