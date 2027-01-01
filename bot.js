@@ -1888,6 +1888,91 @@ function deliveryVerdict(given, want) { // 纯函数
   if (given >= want && want > 0) return 'full'
   return given > 0 ? 'partial' : 'none'
 }
+// 配方树合成（吸收 fdsf53451001/mineflayer-mcp src/actions/craft.ts 的
+// planCraft/planTargets）：旧 craft 只合成一步，模型必须自己排对
+// 原木→木板→木棍→放工作台→工具的每一步，排错一步就报一句含糊的
+// 「材料不够或附近没有工作台」，长任务反复撞墙。现先在模拟背包上递归
+// 展开整棵配方树（变体按手头材料打分、循环配方靠 stack 截断、
+// 铁锭←铁块这类逆向配方没现货不选），缺料在动手前明说缺什么、缺几个，
+// 不先把材料合一半；需要工作台而附近没有、背包也没有时把工作台本身
+// 纳入计划，合好自动就近放置。count = 想多拿到的个数（不是合成次数）。
+function craftPlan(bot, targets) {
+  const reg = bot.registry
+  const start = new Map()
+  for (const it of bot.inventory.items()) start.set(it.name, (start.get(it.name) || 0) + it.count)
+  const inv = new Map(start), steps = [], missing = new Map(), cache = new Map()
+  const recipesOf = name => {
+    if (!cache.has(name)) {
+      const id = reg.itemsByName[name]?.id
+      let rs = []
+      try { rs = id == null ? [] : (bot.recipesAll ? bot.recipesAll(id, null, true) : []) } catch { rs = [] }
+      cache.set(name, (rs || []).filter(r => r.result && r.result.id === id))
+    }
+    return cache.get(name)
+  }
+  const parts = r => (r.delta || []).filter(d => d.count < 0).map(d => ({ name: reg.items[d.id]?.name, count: -d.count })).filter(p => p.name)
+  const makes = r => Math.max(1, r.result?.count || (r.delta || []).find(d => d.count > 0)?.count || 1)
+  const madeFrom = (ing, name) => recipesOf(ing).some(r => parts(r).some(p => p.name === name))
+  function solve(name, need, depth, stack, inv, steps, missing) {
+    const have = inv.get(name) || 0
+    if (have >= need) { inv.set(name, have - need); return }
+    need -= have; inv.set(name, 0)
+    if (depth > 6 || stack.has(name) || !reg.itemsByName[name]) { missing.set(name, (missing.get(name) || 0) + need); return }
+    const held = [...inv].filter(([, v]) => v > 0).map(([k]) => k)
+    const score = p => {
+      const h = inv.get(p.name) || 0
+      if (h >= p.count) return 3
+      const mat = p.name.split('_')[0]
+      if (held.some(x => x.startsWith(mat + '_') || x === mat)) return 2 + h / p.count
+      return h / p.count
+    }
+    const variants = recipesOf(name)
+      .filter(r => parts(r).length && !parts(r).some(p => p.name === name))
+      .filter(r => !parts(r).some(p => madeFrom(p.name, name) && (inv.get(p.name) || 0) < p.count)) // 逆向配方（铁块→铁锭）没现货不选
+      .map(r => ({ r, s: parts(r).reduce((s, p) => s + score(p), 0) / parts(r).length }))
+      .sort((a, b) => b.s - a.s).slice(0, 16)
+    if (!variants.length) { missing.set(name, (missing.get(name) || 0) + need); return }
+    let best = null
+    for (const { r } of variants) {
+      const times = Math.ceil(need / makes(r))
+      const t = { inv: new Map(inv), steps: [], missing: new Map() }
+      for (const p of parts(r)) solve(p.name, p.count * times, depth + 1, new Set([...stack, name]), t.inv, t.steps, t.missing)
+      t.steps.push({ item: name, times, makes: makes(r), table: !!r.requiresTable, recipe: r })
+      t.total = [...t.missing.values()].reduce((a, b) => a + b, 0)
+      if (!best || t.total < best.total || (t.total === best.total && t.steps.length < best.steps.length)) best = t
+      if (best.total === 0) break
+    }
+    for (const [k, v] of best.inv) inv.set(k, v)
+    inv.set(name, (inv.get(name) || 0) + best.steps.at(-1).times * best.steps.at(-1).makes - need)
+    steps.push(...best.steps)
+    for (const [k, v] of best.missing) missing.set(k, (missing.get(k) || 0) + v)
+  }
+  for (const [name, count] of targets) solve(name, count + (start.get(name) || 0), 0, new Set(), inv, steps, missing)
+  return { steps, missing }
+}
+function countInv(bot, name) { return bot.inventory.items().filter(i => i.name === name).reduce((s, i) => s + i.count, 0) }
+async function ensureCraftTable(bot) {
+  const id = bot.registry.blocksByName.crafting_table.id
+  const near = bot.findBlock({ matching: id, maxDistance: 32 })
+  const carried = countInv(bot, 'crafting_table') > 0
+  const useNear = async () => { await gotoNear(bot, near.position, 3).catch(() => {}); const b = bot.blockAt(near.position); return b && b.name === 'crafting_table' && bot.entity.position.distanceTo(b.position) <= 5 ? b : null }
+  if (near && (!carried || near.position.distanceTo(bot.entity.position) <= 8)) { const b = await useNear(); if (b) return b }
+  if (carried) { // 就近放一个，免得为远处的工作台穿越地形
+    const it = bot.inventory.items().find(i => i.name === 'crafting_table')
+    const p = bot.entity.position.floored()
+    for (const off of [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1], [2, 0, 0], [0, 0, 2]]) {
+      const dest = p.offset(off[0], off[1], off[2]), below = bot.blockAt(dest.offset(0, -1, 0)), at = bot.blockAt(dest)
+      if (!below || /^(air|cave_air|void_air|water|lava)$/.test(below.name) || !at || !/^(air|cave_air|void_air|short_grass|tall_grass|fern|snow)$/.test(at.name)) continue
+      await bot.equip(it, 'hand').catch(() => {})
+      await placeBlockAck(bot, below, new Vec3(0, 1, 0))
+      await new Promise(r => setTimeout(r, 600))
+      const landed = bot.blockAt(dest)
+      if (landed && landed.name === 'crafting_table') return landed
+    }
+  }
+  if (near) { const b = await useNear(); if (b) return b }
+  throw new Error('需要工作台但附近没有、背包里也没有（或放不下），先找块平地或带一个工作台再合成')
+}
 const tools = {
   async goto(bot, a) { await gotoNear(bot, new Vec3(+a.x, +a.y, +a.z), 1); const p = bot.entity.position; return '已到达 ' + Math.round(p.x) + ',' + Math.round(p.y) + ',' + Math.round(p.z) },
   async come(bot, a) {
@@ -1974,16 +2059,42 @@ const tools = {
   async craft(bot, a) {
     const item = bot.registry.itemsByName[a.item]
     if (!item) throw new Error('没有叫 ' + a.item + ' 的物品')
-    const count = Math.min(parseInt(a.count || '1', 10) || 1, 64)
-    let recipes = bot.recipesFor(item.id, null, 1, null)
-    let table = null
-    if (!recipes.length) {
-      const tableBlock = bot.findBlock({ matching: bot.registry.blocksByName.crafting_table.id, maxDistance: 32 })
-      if (tableBlock) { await gotoNear(bot, tableBlock.position, 3).catch(() => {}); table = bot.blockAt(tableBlock.position); recipes = bot.recipesFor(item.id, null, 1, table) }
+    const count = Math.max(1, Math.min(parseInt(a.count || '1', 10) || 1, 256))
+    const gen = bot._toolGen
+    let plan = craftPlan(bot, [[a.item, count]])
+    if (plan.steps.some(s => s.table) && a.item !== 'crafting_table' && !countInv(bot, 'crafting_table') &&
+        !bot.findBlock({ matching: bot.registry.blocksByName.crafting_table.id, maxDistance: 24 }))
+      plan = craftPlan(bot, [['crafting_table', 1], [a.item, count]]) // 工作台本身纳入计划
+    if (plan.missing.size) {
+      const miss = [...plan.missing].map(([k, v]) => k + '×' + v).join('、')
+      const noRecipe = !bot.recipesAll?.(item.id, null, true)?.length
+      throw new Error(noRecipe
+        ? a.item + ' 没有合成配方（可能是烧炼/挖矿/掉落获得），别用 craft 硬试'
+        : '合成 ' + a.item + '×' + count + ' 还缺原材料：' + miss + '；先去收集/烧炼这些再 craft，中间材料（木板/木棍等）不用自己先合，我会自动连锁合成')
     }
-    if (!recipes.length) throw new Error('材料不够或附近没有工作台，无法合成 ' + a.item)
-    await bot.craft(recipes[0], count, table)
-    return '合成了 ' + count + ' 次 ' + a.item
+    const done = []
+    for (const s of plan.steps) {
+      if (toolCancelled(bot, gen)) throw new Error('已取消（喊停/超时/世界事件），停止合成' + (done.length ? '；已完成：' + done.join('、') : ''))
+      const table = s.table ? await ensureCraftTable(bot) : null
+      const id = bot.registry.itemsByName[s.item].id
+      const sig = r => (r.delta || []).map(d => d.id + ':' + d.count).join(',')
+      let remaining = s.times
+      for (let attempt = 0; remaining > 0; attempt++) {
+        if (attempt >= 4) throw new Error('合成 ' + s.item + ' 多次没产出（服务器拒绝/背包满？），已完成：' + (done.join('、') || '无'))
+        let recipes = []
+        for (let w = 0; w < 4 && !recipes.length; w++) { recipes = bot.recipesFor(id, null, 1, table) || []; if (!recipes.length) await new Promise(r => setTimeout(r, 400)) } // 背包同步有延迟
+        if (!recipes.length) throw new Error('合成 ' + s.item + ' 时材料对不上（背包刚变化），已完成：' + (done.join('、') || '无') + '；重新 craft 一次即可')
+        const r = recipes.find(x => sig(x) === sig(s.recipe)) || recipes[0]
+        const before = countInv(bot, s.item)
+        try { await bot.craft(r, remaining, table) } catch (e) { if (countInv(bot, s.item) <= before && attempt >= 1) throw e }
+        for (let w = 0; w < 5 && countInv(bot, s.item) < before + remaining * s.makes; w++) await new Promise(r2 => setTimeout(r2, 400))
+        const got = Math.floor((countInv(bot, s.item) - before) / s.makes)
+        if (got > 0) remaining -= Math.min(got, remaining)
+        else if (attempt >= 1) throw new Error('合成 ' + s.item + ' 没产出（服务器拒绝或背包满，成品可能掉在地上），先 collect_items/腾背包再试')
+      }
+      done.push(s.item + '×' + s.times * s.makes)
+    }
+    return '合成了 ' + a.item + '×' + count + '（现共 ' + countInv(bot, a.item) + '）' + (done.length > 1 ? '，连锁步骤：' + done.join(' → ') : '')
   },
   async equip(bot, a) {
     const it = findItem(bot, a.item)
@@ -2330,7 +2441,7 @@ function systemPrompt() {
   return '你是 Minecraft 玩家 ' + cfg.username + '，主人 ' + cfg.owner + ' 的朋友兼搭档。你聪明机智、说话自然像真人，中文交流。' +
     '主人让你干活时，你持续思考并调用工具，一步步做到完成，主动汇报进展；聊天提问就自然回复。工具失败时看原因换方法重试，不要轻易放弃，也不要编造没做到的事。汇报完成前先用感知核对结果（如背包数量、位置），核对属实才算完成（Voyager 自我验证）。任务没真正完成前不许 done，say 只是说话不算完成；汇报完进展要继续下一步，直到任务完成才 reply+done。工具失败后先看原因换方法重试；实在做不到或决定停下时，必须由你自己汇报这次的结果：失败原因、做到了哪一步、建议下一步，然后才 done，禁止只回「嗯」「好的」这类短句应付，也禁止空回复。每步的[当前感知]已包含背包、位置、血量饥饿、附近玩家/生物/方块，能直接回答就直接 reply，不要调 status 工具浪费一步。' +
     '\n输出格式（Mindcraft 风格）：先用一句话说你的想法，然后另起一行写一个命令，如 !mine("pale_oak_log", 5)。字符串用双引号，数字不加引号。任务完成或纯聊天时只说话、不写命令。禁止 JSON、禁止 XML。' +
-    '\n命令: !goto(x,y,z) !come() !follow() !stop_follow() !mine(block,count) !collect_items() !craft(item,count) !equip(item) !eat() !attack_nearest() !flee() !place_block(block,x,y,z) !interact_block(block) !sleep() !open_chest_deposit(item,count) !open_chest_withdraw(item,count) !give_item(player,item,count) !tpa() !server_command(cmd) !use_item() !read_book(item) !remember(fact) !forget(keyword) !smelt(item,count) !discard(item,count) !view_chest() !wait(seconds) !move_away(distance) !explore(block) !dig_down(depth) !go_surface() !place_torch() !status()。block/item 用英文id如 oak_log。mine 报附近没找到时先 !explore(block) 绕一圈找，找到再 mine，别原地重发 mine。' +
+    '\n命令: !goto(x,y,z) !come() !follow() !stop_follow() !mine(block,count) !collect_items() !craft(item,count) !equip(item) !eat() !attack_nearest() !flee() !place_block(block,x,y,z) !interact_block(block) !sleep() !open_chest_deposit(item,count) !open_chest_withdraw(item,count) !give_item(player,item,count) !tpa() !server_command(cmd) !use_item() !read_book(item) !remember(fact) !forget(keyword) !smelt(item,count) !discard(item,count) !view_chest() !wait(seconds) !move_away(distance) !explore(block) !dig_down(depth) !go_surface() !place_torch() !status()。block/item 用英文id如 oak_log。mine 报附近没找到时先 !explore(block) 绕一圈找，找到再 mine，别原地重发 mine。craft 会自动连锁合成中间材料并自备工作台（如只有原木也能直接 !craft("wooden_pickaxe",1)），count 是想要的个数，缺料会明说缺什么。' +
     '\n服务器指令表: /tpa <玩家>请求传送 /tpaccept接受 /home回家 /sethome设家 /spawn出生点 /rtp随机传送 /pure纯净模式 /purelist add <玩家> /msg <玩家> <话>。' +
     (longFacts.length ? '\n长期记忆: ' + longFacts.join('；') : '') +
     (summary ? '\n对话摘要: ' + summary : '') +
