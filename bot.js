@@ -781,6 +781,56 @@ function toolInterruptedByEvent(interruptAt, toolStartAt) { // 纯函数
   return interruptAt > 0 && toolStartAt > 0 && interruptAt >= toolStartAt
 }
 
+// 身边方块净变化摘要（吸收 Ken-2511/minecraft-agent maomao/inside/changes.js
+// trackChanges）：旧逻辑工具只报自己以为的结果，服务器领地回滚（放了又被
+// 还原）、门没关上、水/岩浆蔓延、别人挖掉脚下支撑这类「静默失败」模型
+// 完全看不见，只能靠下次感知猜，长任务容易按假状态继续。现在监听身边
+// 8 格 blockUpdate，按坐标只记净变化（中间来回抵消的不报），每步工具
+// 结果后附一行摘要喂模型；水/岩浆同名液位变化是噪音不记，5 分钟前的
+// 旧变化（闲聊期间攒的）不报，免得误导当前任务。
+function blockSnap(b) { // 纯函数：方块快照 {name, props}，getProperties 异常不崩
+  let props = {}
+  try { for (const [k, v] of Object.entries(b.getProperties ? b.getProperties() : {})) if (k !== 'waterlogged') props[k] = String(v) } catch {}
+  return { name: b.name || '?', props }
+}
+function blockChangeText(before, after) { // 纯函数：净变化描述，无净变化返回 ''
+  if (!before || !after) return ''
+  if (before.name !== after.name) return before.name + '→' + after.name
+  if (before.name === 'water' || before.name === 'lava' || before.name === 'redstone_wire') return '' // 液位/红石功率抖动是噪音
+  const diff = Object.keys(after.props).filter(k => before.props[k] !== after.props[k]).map(k => k + '=' + (before.props[k] ?? '?') + '→' + after.props[k])
+  return diff.length ? after.name + ' ' + diff.join(',') : ''
+}
+function summarizeBlockChanges(entries, now = Date.now()) { // 纯函数：entries=[{before,after,pos,at}]→一行摘要
+  const kinds = new Map()
+  for (const e of entries) {
+    if (now - e.at > 5 * 60000) continue
+    const what = blockChangeText(e.before, e.after)
+    if (what) kinds.set(what, [...(kinds.get(what) || []), e.pos])
+  }
+  const lines = [...kinds].slice(0, 8).map(([what, at]) =>
+    what + (at.length > 1 ? ' ×' + at.length : '') + ' @' + at.slice(0, 3).map(q => q.x + ',' + q.y + ',' + q.z).join(' ') + (at.length > 3 ? ' …' : ''))
+  if (kinds.size > 8) lines.push('…还有 ' + (kinds.size - 8) + ' 种变化')
+  return lines.join('；')
+}
+function trackBlockChanges(bot) {
+  bot._blockChanges = new Map()
+  bot.on('blockUpdate', (before, after) => {
+    try {
+      if (!before || !after || !bot.entity || after.position.distanceTo(bot.entity.position) > 8) return
+      const key = after.position.x + ',' + after.position.y + ',' + after.position.z
+      if (bot._blockChanges.size >= 2000 && !bot._blockChanges.has(key)) return
+      const prev = bot._blockChanges.get(key)
+      bot._blockChanges.set(key, { before: prev ? prev.before : blockSnap(before), after: blockSnap(after), pos: { x: after.position.x, y: after.position.y, z: after.position.z }, at: Date.now() })
+    } catch {}
+  })
+}
+function drainBlockChanges(bot) {
+  if (!bot || !bot._blockChanges || !bot._blockChanges.size) return ''
+  const text = summarizeBlockChanges([...bot._blockChanges.values()])
+  bot._blockChanges.clear()
+  return text
+}
+
 // 复活看门狗（吸收 yc-software/minecraft-agent-harness src/body/respawn.js
 // 的 generation 守卫 + recoveryTimeout：死亡后不是发一次 respawn 就算完，
 // 要等 spawn 确认才算恢复，超时要有动作）：旧逻辑死亡后 2 秒只发一次
@@ -2746,7 +2796,8 @@ async function agentLoop(bot, from, text) {
         recordJournal('卡住停下', reply); currentTask = ''; clearCheckpoint()
         return
       }
-      history.push({ role: 'user', content: '[工具结果] ' + result + (eventInterrupted ? '（执行期间发生世界事件打断：此结果可能未真正完成、状态已变，不要直接当成功，先按下一条事件和最新感知核实再继续；这不算工具本身失败）' : '') + (lastToolFailed ? recoveryHint(out.tool, out.args, result, Math.max(failStreak, coarseFail)) : '') + (unverifiedNote ? '\n[系统未验证] ' + unverifiedNote + (unverifiedStreak >= 2 ? '。同一获取动作已连着 ' + unverifiedStreak + ' 次没真拿到东西，严禁再用同一招：换位置/换目标/先腾背包或补前置，做不到就汇报卡点。' : '。') : '') + (errSigStreak === 2 ? '\n[系统] 同一工具已两次报同一个错误，换坐标/换参数没用：先补前置条件（缺工具就先合成、不可达就换区域）或换完全不同的工具，再失败一次我会停下汇报。' : '') + (failStreak >= 3 ? '\n[系统] 同一操作已连败 ' + failStreak + ' 次，禁止原样重试：换工具/换参数/先感知确认，做不到就汇报卡点。' : '') + (coarseFail >= 4 && failStreak < 3 ? '\n[系统] 同类动作 ' + out.tool + ' 已连败 ' + coarseFail + ' 次，不要只微调坐标/参数继续试：换工具、换区域或先感知确认，做不到就汇报卡点。' : '') + (ppCycles === 2 ? '\n[系统] 你正在两个动作之间来回往返（A-B-A-B）且背包零收益，属于往返死循环：严禁继续这两个动作，立刻换全新方向/目标或完全不同的工具打破循环。' : '') + (cyc.reps === 2 ? '\n[系统] 你正在重复同一组 ' + cyc.len + ' 步动作（已 ' + cyc.reps + ' 轮）且背包毫无进展，属于多步死循环：严禁再按这个顺序做，立刻换全新目标/区域或完全不同的工具打破循环，再重复一轮我会停下汇报。' : '') + (stallCount >= 3 ? '\n[系统] 你已在世界状态不变的情况下重复同一动作 ' + stallCount + ' 次，属于原地打转：立刻换工具/换目标/先感知，做不到就汇报卡点，不要再重复。' : '') + (pollingVerdict(pollStreak) === 'warn' ? '\n[系统] 你已连续 ' + pollStreak + ' 步只等待/查状态：等的东西好了就立刻做下一步真动作，还没好就说明在等什么；再轮询下去我会停下汇报。' : '') })
+      const blockChanges = drainBlockChanges(bot)
+      history.push({ role: 'user', content: '[工具结果] ' + result + (blockChanges ? '\n[身边方块变化] ' + blockChanges + '（净变化：放/挖被服务器回滚、门状态、水火蔓延都看这里，与工具结果矛盾时以变化为准）' : '') + (eventInterrupted ? '（执行期间发生世界事件打断：此结果可能未真正完成、状态已变，不要直接当成功，先按下一条事件和最新感知核实再继续；这不算工具本身失败）' : '') + (lastToolFailed ? recoveryHint(out.tool, out.args, result, Math.max(failStreak, coarseFail)) : '') + (unverifiedNote ? '\n[系统未验证] ' + unverifiedNote + (unverifiedStreak >= 2 ? '。同一获取动作已连着 ' + unverifiedStreak + ' 次没真拿到东西，严禁再用同一招：换位置/换目标/先腾背包或补前置，做不到就汇报卡点。' : '。') : '') + (errSigStreak === 2 ? '\n[系统] 同一工具已两次报同一个错误，换坐标/换参数没用：先补前置条件（缺工具就先合成、不可达就换区域）或换完全不同的工具，再失败一次我会停下汇报。' : '') + (failStreak >= 3 ? '\n[系统] 同一操作已连败 ' + failStreak + ' 次，禁止原样重试：换工具/换参数/先感知确认，做不到就汇报卡点。' : '') + (coarseFail >= 4 && failStreak < 3 ? '\n[系统] 同类动作 ' + out.tool + ' 已连败 ' + coarseFail + ' 次，不要只微调坐标/参数继续试：换工具、换区域或先感知确认，做不到就汇报卡点。' : '') + (ppCycles === 2 ? '\n[系统] 你正在两个动作之间来回往返（A-B-A-B）且背包零收益，属于往返死循环：严禁继续这两个动作，立刻换全新方向/目标或完全不同的工具打破循环。' : '') + (cyc.reps === 2 ? '\n[系统] 你正在重复同一组 ' + cyc.len + ' 步动作（已 ' + cyc.reps + ' 轮）且背包毫无进展，属于多步死循环：严禁再按这个顺序做，立刻换全新目标/区域或完全不同的工具打破循环，再重复一轮我会停下汇报。' : '') + (stallCount >= 3 ? '\n[系统] 你已在世界状态不变的情况下重复同一动作 ' + stallCount + ' 次，属于原地打转：立刻换工具/换目标/先感知，做不到就汇报卡点，不要再重复。' : '') + (pollingVerdict(pollStreak) === 'warn' ? '\n[系统] 你已连续 ' + pollStreak + ' 步只等待/查状态：等的东西好了就立刻做下一步真动作，还没好就说明在等什么；再轮询下去我会停下汇报。' : '') })
       await compressIfNeeded()
     }
     log(C.blue + '[回复] 这事有点复杂，我先做到这，你看看还差啥' + C.reset)
@@ -2919,6 +2970,7 @@ function start() {
   installPositionGuard(bot) // 坐标 NaN 就地修复，防击退污染后长任务冻结
   wrapMovementTickEnd(bot) // 移动包后补 tick_end，防新版服务端限流踢人
   installPacketGuard(bot) // play 阶段不可解析包跳过，防登录即掉线循环
+  trackBlockChanges(bot) // 身边方块净变化摘要，工具结果后喂模型（防静默回滚/蔓延看不见）
   const connectAt = Date.now()
   bot._spawnTimer = setTimeout(() => {
     if (spawnTimeoutDue(connectAt, Date.now(), !!bot.entity, bot === currentBot)) {
