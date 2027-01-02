@@ -1082,6 +1082,123 @@ function installBreathReflex(bot) {
     } catch {}
   })
 }
+// 开门穿行（吸收 mentifaber29/voxelborne src/body/doorWalk.ts 的
+// doorsAsWays+openDoorsOnTheWay+plainDoorNodes，pub18 最新版）：旧逻辑
+// pathfinder 把关着的木门/栅栏门当整块墙（canOpenDoors 默认关且只管栅栏
+// 门），进主人基地/村庄房子/要塞时寻路直接失败或卡在门框，长任务断在
+// 一扇门上。现在手能开的门（除铁门）对规划是通路、走到跟前自动点击
+// 打开、穿过后关上（原本开着的不碰）；路径节点落在门板上会被抬高一格
+// 导致跳不上，path_update 时把门格节点压回门格中心地面。适配 4U4N：
+// 点击后 1.5 秒门没开（领地/锁门插件拒绝）就把这扇门拉黑 60 秒当墙，
+// 并通知 gotoNear 立刻重规划绕行，不再顶着锁门等卡住计时；水下当气穴
+// 用的门不点击，免得把气穴门扇开挡路。
+// door-walk-begin
+function opensByHand(name) { // 纯函数：手能开的门/栅栏门（铁门除外）
+  return typeof name === 'string' && ((name.endsWith('_door') && name !== 'iron_door') || name.endsWith('_fence_gate'))
+}
+function doorStandsOpen(block) { // 纯函数
+  try { const o = block && block.getProperties && block.getProperties().open; return o === true || o === 'true' } catch { return false }
+}
+function doorCellsAhead(pos, yaw) { // 纯函数：脚下到前方 1.5 格、脚/头两层待查格
+  const fx = -Math.sin(yaw), fz = -Math.cos(yaw), out = [], seen = new Set()
+  for (const d of [0, 0.5, 1, 1.5]) for (const dy of [0, 1]) {
+    const c = { x: Math.floor(pos.x + fx * d), y: Math.floor(pos.y + 0.01) + dy, z: Math.floor(pos.z + fz * d) }
+    const k = c.x + ',' + c.y + ',' + c.z
+    if (!seen.has(k)) { seen.add(k); out.push(c) }
+  }
+  return out
+}
+function doneWithDoor(door, distance, now) { // 纯函数：穿过了/转身远离/在门前停留够久
+  return door.entered || distance >= door.nearest + 1 || (door.stillSince !== null && now - door.stillSince >= 2000)
+}
+function plainDoorNodes(path, blockAt) { // 纯函数：门格节点压回格中心地面，返回改了几个
+  let n = 0
+  for (const node of path || []) {
+    if (!Number.isInteger(node.y)) continue
+    const cell = { x: Math.floor(node.x), y: node.y - 1, z: Math.floor(node.z) }
+    const b = blockAt(cell)
+    if (!b || !opensByHand(b.name) || !b.name.endsWith('_door')) continue
+    let half; try { half = b.getProperties && b.getProperties().half } catch {}
+    if (half !== 'lower') continue
+    node.x = cell.x + 0.5; node.y = cell.y; node.z = cell.z + 0.5; n++
+  }
+  return n
+}
+// door-walk-end
+function doorsAsWays(bot, mv) { // 规划层：手开门=通路（拉黑的锁门除外，当墙绕行）
+  const ids = new Set((bot.registry?.blocksArray || []).filter(b => opensByHand(b.name)).map(b => b.id))
+  const own = mv.getBlock.bind(mv)
+  mv.getBlock = (pos, dx, dy, dz) => {
+    const b = own(pos, dx, dy, dz)
+    if (pos && ids.has(b.type)) {
+      const x = pos.x + dx, y = pos.y + dy, z = pos.z + dz, now = Date.now(), bl = bot._doorBlacklist
+      const locked = bl && [y, y - 1].some(yy => (bl.get(x + ',' + yy + ',' + z) || 0) > now)
+      if (!locked) { b.safe = true; b.physical = false; b.openable = false }
+    }
+    return b
+  }
+}
+function installDoorWalk(bot) {
+  bot._doorBlacklist = new Map(); bot._doorStop = null
+  const opened = new Map() // 自己打开的门：lower 格 key -> {cell,nearest,entered,stillSince}
+  let clickedAt = 0, busy = false, asked = null // asked: 点击后等服务器确认新状态
+  const click = (block, lower, open, after) => {
+    busy = true; clickedAt = Date.now()
+    bot.activateBlock(block).then(() => { asked = { cell: lower, open, at: Date.now() }; after() }).catch(() => {}).finally(() => { busy = false })
+  }
+  bot.on('path_update', (results) => { try { if (results?.path?.length) plainDoorNodes(results.path, c => bot.blockAt(new Vec3(c.x, c.y, c.z))) } catch {} })
+  bot.on('physicsTick', () => {
+    try {
+      const e = bot.entity
+      if (!e || !e.position || !(bot.health > 0) || bot.isSleeping) return
+      const p = e.position, now = Date.now()
+      const walking = !!(bot.pathfinder?.isMoving?.() || bot.controlState?.forward || bot.controlState?.sprint)
+      for (const door of opened.values()) {
+        door.nearest = Math.min(door.nearest, Math.hypot(p.x - (door.cell.x + 0.5), p.z - (door.cell.z + 0.5)))
+        if (Math.floor(p.x) === door.cell.x && Math.floor(p.z) === door.cell.z && Math.abs(p.y - door.cell.y) < 1.5) door.entered = true
+        if (walking) door.stillSince = null; else if (door.stillSince === null) door.stillSince = now
+      }
+      if (asked) { // 等服务器回状态，期间不重复点同一扇门（上下半格状态同步有延迟）
+        const b = bot.blockAt(new Vec3(asked.cell.x, asked.cell.y, asked.cell.z))
+        if (!b || !opensByHand(b.name) || doorStandsOpen(b) === asked.open) asked = null
+        else if (now - asked.at > 1500) {
+          if (asked.open) { // 点了没开=锁门/领地拒绝：拉黑当墙并让寻路立刻重规划绕行
+            bot._doorBlacklist.set(asked.cell.x + ',' + asked.cell.y + ',' + asked.cell.z, now + 60000)
+            bot._doorStop = { at: now }
+            opened.delete(asked.cell.x + ',' + asked.cell.y + ',' + asked.cell.z)
+          }
+          asked = null
+        }
+        if (asked) return
+      }
+      if (busy || now - clickedAt < 300) return
+      if (walking) {
+        for (const cell of doorCellsAhead(p, e.yaw)) {
+          const block = bot.blockAt(new Vec3(cell.x, cell.y, cell.z))
+          if (!block || !opensByHand(block.name) || doorStandsOpen(block)) continue
+          let half; try { half = block.getProperties?.().half } catch {}
+          const lower = half === 'upper' ? { x: cell.x, y: cell.y - 1, z: cell.z } : cell
+          if (lower !== cell) { const under = bot.blockAt(new Vec3(lower.x, lower.y, lower.z)); if (under?.name === block.name && doorStandsOpen(under)) continue }
+          if ((bot._doorBlacklist.get(lower.x + ',' + lower.y + ',' + lower.z) || 0) > now) continue
+          if (block.name.endsWith('_door')) { // 水下气穴门不点
+            const over = bot.blockAt(new Vec3(lower.x, lower.y + 2, lower.z))
+            let wl; try { wl = over?.getProperties?.().waterlogged } catch {}
+            if (over && (WATER_FILLED.test(over.name) || wl === true || wl === 'true')) continue
+          }
+          click(block, lower, true, () => opened.set(lower.x + ',' + lower.y + ',' + lower.z, { cell: lower, nearest: Infinity, entered: false, stillSince: null }))
+          return
+        }
+      }
+      for (const [key, door] of opened) { // 穿过后关上自己开的门
+        const block = bot.blockAt(new Vec3(door.cell.x, door.cell.y, door.cell.z))
+        if (!block || !opensByHand(block.name) || !doorStandsOpen(block)) { opened.delete(key); continue }
+        const d = Math.hypot(p.x - (door.cell.x + 0.5), p.z - (door.cell.z + 0.5))
+        if (d > 6) opened.delete(key)
+        else if (d >= 1.6 && d <= 4 && Math.abs(p.y - door.cell.y) < 2 && doneWithDoor(door, d, now)) { click(block, door.cell, false, () => opened.delete(key)); return }
+      }
+    } catch {}
+  })
+}
 // 防踢挂机让路（吸收 nooblk-98/MineBot src/antiAfk.js 的 pauseAntiAfk/
 // resumeAntiAfk：导航/睡觉/取食期间暂停随机动作，免得和 pathfinder 抢
 // control states）：旧逻辑每 50 秒无条件转头+跳 300ms，长任务执行中也照
@@ -1726,6 +1843,7 @@ async function gotoNear(bot, pos, range, opts) {
   const token = taskToken
   const gen = bot._toolGen
   bot._edgeStop = null
+  bot._doorStop = null // 锁门标记同理，只认本次寻路期间新发生的
   bot._lagStop = null // 本次寻路开始前的旧卡顿标记不算数，只认寻路期间新发生的
   const xzOnly = !!(opts && opts.xzOnly)
   const dist = () => bot.entity ? navDistance(bot.entity.position, pos, xzOnly) : Infinity
@@ -1748,6 +1866,12 @@ async function gotoNear(bot, pos, range, opts) {
         if (bot._edgeStop && now - bot._edgeStop.at < 2000 && d > r + 1) { // 悬崖刹停：不等卡住计时，立刻回喂换路线
           clearInterval(timer)
           reject(new Error('EDGE:' + (Number.isFinite(bot._edgeStop.drop) ? bot._edgeStop.drop : '8+')))
+          return
+        }
+        if (bot._doorStop && d > r + 1) { // 前方门点了没开（锁门/领地拒绝，已拉黑当墙）：立刻重规划绕行，不顶门等卡住
+          clearInterval(timer)
+          try { bot.pathfinder.setGoal(null); bot.clearControlStates() } catch {}
+          reject(new Error('DOOR:' + Math.round(d)))
           return
         }
         if (bot._lagStop) { // 事件循环刚堵死过：中止寻路让出循环，防 keep-alive 超时被踢丢长任务
@@ -1787,22 +1911,23 @@ async function gotoNear(bot, pos, range, opts) {
       if (/^LOWHP:/.test(e.message || '')) throw new Error('寻路途中血量跌到 ' + e.message.slice(6) + ' 已刹停（目标本身没问题，别记死路）；先 eat 吃东西回血、或 flee 逃离追打你的怪，血回上来再继续原任务，不要带伤硬走')
       if (e.message === 'HEAP') throw new Error('寻路中手机内存压力过高已中止（防进程 OOM 崩溃丢任务）；先 goto 一个 16 格内的近处中转点分段走，或等一会儿再试')
       if (/^LAG:/.test(e.message || '')) throw new Error('寻路期间事件循环卡顿 ' + e.message.slice(4) + 's 已中止寻路（防 keep-alive 超时被踢丢任务，目标本身未必不可达）；先 goto 一个 16 格内的近处中转点分段走，不要直接寻路去远目标')
-      if (!/^(STUCK|EDGE):/.test(e.message || '')) throw e
-      const edge = e.message.startsWith('EDGE:')
-      if (attempt) { rememberUnreachable(pos, bot.entity?.position, edge ? '前方悬崖刹停' : '重规划后仍卡住')
-        const stalls = edge ? 0 : recordNavStall() // 频率守卫：5分钟内卡住≥5次=被困，先脱困
+      if (!/^(STUCK|EDGE|DOOR):/.test(e.message || '')) throw e
+      const edge = e.message.startsWith('EDGE:'), door = e.message.startsWith('DOOR:')
+      if (attempt) { rememberUnreachable(pos, bot.entity?.position, edge ? '前方悬崖刹停' : door ? '前方门锁着打不开' : '重规划后仍卡住')
+        const stalls = edge || door ? 0 : recordNavStall() // 频率守卫：5分钟内卡住≥5次=被困，先脱困
         if (stalls < 0) log('[寻路] 5分钟内卡住 ' + (-stalls) + ' 次，判定被困，要求先脱困')
         throw new Error(edge
         ? '前方是悬崖（落差约 ' + e.message.slice(5) + ' 格）已刹停防摔，换条路线绕过去或换个目标，不要朝这个方向硬走'
+        : door ? '前方木门点了没开（多半被锁/领地保护），绕行重规划后仍过不去（还差约 ' + e.message.slice(5) + ' 格）；换个入口、走近一点再试，或先感知周围找路，不要顶门重试'
         : '寻路无进展已放弃：重规划后仍卡住（还差约 ' + e.message.slice(6) + ' 格），目标可能不可达或被堵；换个目标、走近一点再试，或先感知周围找路'
           + (stalls < 0 ? '。注意：你已在5分钟内寻路卡住 ' + (-stalls) + ' 次，这不是单个目标的问题，你多半被困在坑/墙角里了：立刻先脱困——感知周围，跳跃上台阶、挖开挡路的身边方块、或朝开阔方向走出16格外，脱困成功前禁止再朝任何远目标寻路' : '')) }
-      if (!edge) { // 首次卡住先微脱困再重规划（悬崖刹停不脱困，防往外冲）
+      if (!edge && !door) { // 首次卡住先微脱困再重规划（悬崖/锁门不脱困，直接绕行重规划）
         const moved = await microEscape(bot, gen).catch(() => 0)
         if (token !== taskToken || toolCancelled(bot, gen)) throw new Error('已取消（喊停/超时/世界事件），停止寻路')
         if (moved >= 1.2) log('[寻路] 卡住微脱困成功（挪开约 ' + moved.toFixed(1) + ' 格），重新寻路')
       }
-      bot._edgeStop = null
-      log(edge ? '[寻路] 悬崖刹停，自动绕行重规划一次' : '[寻路] 卡住，自动重新寻路一次')
+      bot._edgeStop = null; bot._doorStop = null
+      log(edge ? '[寻路] 悬崖刹停，自动绕行重规划一次' : door ? '[寻路] 前方门打不开，已拉黑，自动绕行重规划一次' : '[寻路] 卡住，自动重新寻路一次')
     } finally { clearInterval(timer) }
     await new Promise(res => setTimeout(res, 300))
   }
@@ -3318,6 +3443,7 @@ function start() {
   bot.loadPlugin(pathfinder)
   trackOwnAir(bot) // 插件监听之后修正氧气，防附近生物的 air_supply 覆盖自己的
   installBreathReflex(bot) // 头入水持续按跳上浮，工具下潜氧气≤8 才抢
+  installDoorWalk(bot) // 木门/栅栏门自动开门穿行、过后关上，锁门拉黑绕行
   trackDamageCause(bot) // 记录伤害来源，掉血/死亡事件带原因给模型
   installPositionGuard(bot) // 坐标 NaN 就地修复，防击退污染后长任务冻结
   wrapMovementTickEnd(bot) // 移动包后补 tick_end，防新版服务端限流踢人
@@ -3346,6 +3472,7 @@ function start() {
     reconnectDelay = 5000
     const mv = new Movements(bot); mv.canDig = false // 防传送后区块未加载时 pathfinder digTime 空指针崩溃
     mv.maxDropDown = SAFE_DROP; mv.allowParkour = false // harness guards：不规划跳崖/跑酷路线，手机延迟下必摔
+    doorsAsWays(bot, mv) // 手开门对规划是通路，不再把关着的木门当墙绕远/失败
     installEdgeGuard(bot)
     bot.pathfinder.setMovements(mv)
     bot.pathfinder.thinkTimeout = 5000 // 有界寻路（cxk hiyori.8）：gotoNear 按距离动态调，默认 5s
