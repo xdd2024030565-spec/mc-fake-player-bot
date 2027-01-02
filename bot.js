@@ -1830,6 +1830,27 @@ function navGoalFor(goals, pos, r, xzOnly) { // 纯函数（goals 注入便于�
   return xzOnly ? new goals.GoalNearXZ(pos.x, pos.z, r) : new goals.GoalNear(pos.x, pos.y, pos.z, r)
 }
 // nav-goal-end
+// 远距分段推进（吸收 Zhu070124/minecraft-ai-companion src/behaviors.js 的
+// _canReach 可行性预检：距离>150 直接拒绝，防寻路在不可达远目标上空转；
+// 本 bot 不照搬拒绝——主人给的远坐标是真任务，拒绝等于丢长任务。改成
+// 预检后自动分段：水平距离>128（searchRadius 封顶，见 navBudget）时先朝
+// 目标方向走 64 格中转点（XZ 目标不带高度，见 navGoalFor），逐段靠近后
+// 再走最后一段三维目标；单次最多 16 段（约 1024 格），再远多半是坐标
+// 写错/该用 tpa，快速报错回喂而不是走十几分钟。某段失败时错误里带已
+// 推进到的位置，模型重试 goto 是从新位置续走，不是从头再来。
+// nav-segment-begin
+const NAV_SEGMENT_TRIGGER = 128, NAV_SEGMENT_STEP = 64, NAV_SEGMENT_MAX = 16
+function navWaypoint(from, pos, step = NAV_SEGMENT_STEP) { // 纯函数：朝目标 step 格的中转点，y 借当前高度
+  if (!from || !pos) return null
+  const dx = pos.x - from.x, dz = pos.z - from.z, d = Math.hypot(dx, dz)
+  if (!(d > step)) return null
+  return { x: from.x + dx / d * step, y: from.y, z: from.z + dz / d * step }
+}
+function navSegmentVerdict(horizDist) { // 纯函数：'direct'|'segment'|'tooFar'
+  if (!Number.isFinite(horizDist) || horizDist <= NAV_SEGMENT_TRIGGER) return 'direct'
+  return horizDist > NAV_SEGMENT_TRIGGER + NAV_SEGMENT_STEP * NAV_SEGMENT_MAX ? 'tooFar' : 'segment'
+}
+// nav-segment-end
 async function gotoNear(bot, pos, range, opts) {
   if (agentRunning) setStatus('寻路中')
   // 进展感知寻路（吸收 MC-CIV 的 thinkTimeout + 无进展放弃）：不可达/被堵目标
@@ -1851,6 +1872,25 @@ async function gotoNear(bot, pos, range, opts) {
   if (remembered) throw new Error('这个地点约10分钟内刚寻路失败过（' + remembered.reason + '），已记住不再重复走同一条死路；换个目标，或先走到16格外的另一个方向再接近，或等几分钟再试')
   const heapRatio = heapTooHigh()
   if (heapRatio) throw new Error('手机内存压力过高（堆已用 ' + Math.round(heapRatio * 100) + '%），已停止扩展寻路防进程崩溃丢任务；先 goto 一个 16 格内的近处中转点分段走，或等一会儿再试，不要直接寻路去远目标')
+  if (!(opts && opts.noSegment) && bot.entity) { // 远距自动分段（见 navSegmentVerdict）
+    const horiz = () => Math.hypot(pos.x - bot.entity.position.x, pos.z - bot.entity.position.z)
+    const verdict = navSegmentVerdict(horiz())
+    if (verdict === 'tooFar') throw new Error('目标在约 ' + Math.round(horiz()) + ' 格外，太远不直接走（坐标可能写错）；确认坐标无误就用 tpa 传送，或分多次 goto 朝目标方向逐步靠近，不要一次给上千格外的坐标')
+    if (verdict === 'segment') {
+      for (let seg = 0; seg < NAV_SEGMENT_MAX && horiz() > NAV_SEGMENT_TRIGGER; seg++) {
+        if (token !== taskToken || toolCancelled(bot, gen)) throw new Error('已取消（喊停/超时/世界事件），停止寻路')
+        const wp = navWaypoint(bot.entity.position, pos)
+        if (!wp) break
+        log('[寻路] 远距分段第 ' + (seg + 1) + ' 段：先朝目标走约 ' + NAV_SEGMENT_STEP + ' 格（还剩约 ' + Math.round(horiz()) + ' 格）')
+        try { await gotoNear(bot, new Vec3(wp.x, wp.y, wp.z), 3, { xzOnly: true, noSegment: true, allowLowHealth: !!(opts && opts.allowLowHealth) }) }
+        catch (e) {
+          if (token !== taskToken || toolCancelled(bot, gen)) throw e
+          const p = bot.entity.position
+          throw new Error('远距分段第 ' + (seg + 1) + ' 段没走通（' + e.message + '）；已推进到 ' + Math.round(p.x) + ',' + Math.round(p.y) + ',' + Math.round(p.z) + '，离终点还剩约 ' + Math.round(horiz()) + ' 格，进度没丢：感知周围换路线后重试 goto 同一终点会从这里续走，不要改终点坐标')
+        }
+      }
+    }
+  }
   const budget = navBudget(dist())
   bot.pathfinder.searchRadius = budget.searchRadius
   bot.pathfinder.thinkTimeout = budget.thinkTimeout
