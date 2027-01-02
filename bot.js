@@ -2866,6 +2866,14 @@ const POLLING_TOOLS = new Set(['status', 'wait', 'say'])
 function isPollingTool(name) { return POLLING_TOOLS.has(name) } // 纯函数
 function pollingVerdict(streak) { return streak >= 20 ? 'stop' : streak >= 10 ? 'warn' : '' } // 纯函数
 
+// 错误预算渐进恢复（吸收 Mai-xiyu/Minecraft_AI ai/agent.py 的分类错误阈值
+// _check_error_thresholds + _reset_action_errors：成功只把动作错误计数减 1
+// 而非清零或永不恢复）：旧逻辑 formatRetries/nudges 在整个长任务里只增不减，
+// 几十步里偶尔串一次格式、偶尔想提前收工，累计到阈值就把正在推进的任务
+// 误杀。现在每有一步正常输出/真工具成功，相应预算衰减 1：连续犯错照样
+// 触发停下，零星犯错被中间的成功抵消，长任务不会死于累计小毛病。
+function decayBudget(n) { return Math.max(0, (n || 0) - 1) } // 纯函数
+
 // 跨工具无进展守卫（吸收 DEARSHARK123/mc-agent-eval src/decision/stepper.js
 // 的 sameState/no_progress：连续观察到完全相同的状态=上一步什么都没改变，
 // 同样的问题只会买到同样的答案）：旧守卫全按「同一动作」计数——同参数连败、
@@ -3173,6 +3181,7 @@ async function agentLoop(bot, from, text) {
         if (taskLike) recordJournal('未完成', reply); currentTask = ''; clearCheckpoint()
         return
       }
+      formatRetries = decayBudget(formatRetries) // 正常输出一步：格式错误预算衰减（见 decayBudget）
       if (out.thought) log(C.magenta + '[AI] ' + out.thought + C.reset)
       if (out.reply !== undefined || out.done || !out.tool) {
         if (taskLike && toolsUsed === 0 && nudges < 2) { nudges++; history.push({ role: 'user', content: '[系统] 这是任务，不要只回复，立刻调用工具执行，完成后才 done。' }); continue }
@@ -3295,7 +3304,7 @@ async function agentLoop(bot, from, text) {
       }
       lastToolFailed = result.startsWith('失败:') && !eventInterrupted
       if (lastToolFailed) lastFailure = result.slice(3)
-      else if (!eventInterrupted) { aiResumeCount = 0; staleRejects = 0 } // 有一步真成功：接口恢复、世界稳定，续跑/过期作废额度清零；被事件打断的「成功」不算
+      else if (!eventInterrupted) { aiResumeCount = 0; staleRejects = 0; nudges = decayBudget(nudges); emptyRetries = decayBudget(emptyRetries); reportNudges = decayBudget(reportNudges) } // 有一步真成功：接口恢复、世界稳定，续跑/过期作废额度清零；被事件打断的「成功」不算
       // 无进展守卫：同一工具同参数连败 3 次，禁止原样重试，逼模型换方法或汇报
       const sig = out.tool + JSON.stringify(out.args || {})
       // 被世界事件打断不是工具失败：不计连败/同类连败/错误签名/往返/停滞，防误判卡死停任务
