@@ -1018,6 +1018,13 @@ function escalateKickCooldown(prev, cls, now = Date.now()) { // 纯函数：同�
 function connectionVerdict(bot, cur) { // 纯函数：''=可执行，否则原因
   if (!bot || bot !== cur) return 'stale'
   if (bot._ended) return 'ended'
+  // 底层 socket 已死但 end 事件还没到（手机切网/信号断的窗口，吸收
+  // gigio1023/minecraft-llm-agent-community probe/src/runtime/actions/
+  // sessionPreflight.ts clientLooksEnded）：只看 _ended 会把工具派发进
+  // 死连接，挂到看门狗超时还计连败/污染失败记忆。client.ended 与
+  // socket.destroyed 任一为真即视为断线，存检查点等重连续跑。
+  const client = bot._client
+  if (client && (client.ended === true || (client.socket && client.socket.destroyed === true))) return 'socket-ended'
   if (!bot.entity || !bot.entity.position) return 'not-spawned'
   return ''
 }
@@ -3294,6 +3301,20 @@ async function agentLoop(bot, from, text) {
       }
       { const cv = connectionVerdict(bot, currentBot) // 派发前再查一次：思考期间断线不把工具发到死连接上计连败
         if (cv) { if (taskLike && currentTask) saveCheckpoint('派发 ' + out.tool + ' 前连接未就绪（' + cv + '），等待重连后继续'); log('[自主] 派发前连接未就绪（' + cv + '），' + out.tool + ' 未执行，检查点保留等重连续跑'); setStatus(''); return } }
+      // 思考期间死亡（sessionPreflight 的 dead_or_respawning 一项）：循环顶的
+      // waitForRespawn 只挡思考前，aiChat 思考的几秒里被打死时工具会派发给
+      // 尸体，挂超时还计连败。派发前再查血量：死了先等复活，刚才那步作废，
+      // 复活后看新感知（位置/背包都变了）重新决策；等不到复活存检查点停下。
+      if (bot.health != null && bot.health <= 0) {
+        log('[自主] 思考期间已死亡，' + out.tool + ' 未派发，等复活后重新决策')
+        if (!(await waitForRespawn(bot, token))) {
+          if (token === taskToken && bot === currentBot) { if (taskLike && currentTask) saveCheckpoint('死亡未复活，任务保留'); log('[自主] 等复活超时，任务检查点保留，复活后重发指令即可续'); sayChat(bot, '我死了还没复活成功，任务先存着，复活后你喊我继续。') }
+          setStatus(''); return
+        }
+        if (token !== taskToken) { log('[AI] 任务被中断'); setStatus(''); return }
+        history.push({ role: 'user', content: '[系统] 你刚才思考期间死亡并已复活，刚才计划的 ' + out.tool + ' 已作废没执行。先看最新感知确认位置和背包（掉落物可能不在身上），再决定继续原任务还是先回去捡东西。' })
+        continue
+      }
       log(C.yellow + '[AI→工具] ' + out.tool + ' ' + JSON.stringify(out.args || {}) + C.reset)
       let result
       setStatus('调用工具 ' + out.tool)
