@@ -1266,6 +1266,45 @@ function repairNaNPosition(pos, vel, cache) { // 纯函数：就地修复，返�
   if (vel) for (const k of ['x', 'y', 'z']) if (!Number.isFinite(vel[k])) { vel[k] = 0; touched = true }
   return touched
 }
+// 效果生命周期（吸收 Zyzzyva0381/mc-agent-api src/movement-compat.js
+// installEffectLifecycle）：mineflayer 把 entity_effect 的 duration 存下
+// 就再不递减，bot.entity 重生/切维度也不重置——remove_entity_effect
+// 只要漏一个包（切网/重生窗口常见），漂浮/缓降/挖掘疲劳就永久挂在
+// 身上：物理按假效果算速度、digTime 按假疲劳算时长，长任务莫名飘
+// 起来或挖一块等半天。现在每 physicsTick 递减有限时长效果，到期后
+// 留宽限（时长25%钳在2~10秒，防服务器 TPS 卡顿误杀真效果）仍没等到
+// 移除包就自己清掉并发 entityEffectEnd；重生直接清空（原版重生是
+// 全新玩家，维度切换服务器会重发，真效果不丢）。无限时长(-1)不动。
+function effectTickStep(effects, tracked) { // 纯逻辑：就地递减，返回到期清除的效果列表
+  const ended = []
+  if (!effects) return ended
+  for (const key of Object.keys(effects)) {
+    const eff = effects[key]
+    if (!eff || !Number.isFinite(eff.duration) || eff.duration < 0) continue
+    let meta = tracked.get(eff)
+    if (!meta) {
+      meta = { grace: Math.min(200, Math.max(40, Math.ceil(eff.duration * 0.25))), overdue: 0 }
+      tracked.set(eff, meta)
+    }
+    if (eff.duration > 0) eff.duration--
+    else if (++meta.overdue >= meta.grace) { delete effects[key]; ended.push(eff) }
+  }
+  return ended
+}
+function installEffectLifecycle(bot) {
+  if (!bot || bot._effectLifecycleInstalled) return
+  bot._effectLifecycleInstalled = true
+  const tracked = new WeakMap()
+  bot.on('respawn', () => {
+    const effects = bot.entity?.effects
+    if (effects) for (const id of Object.keys(effects)) delete effects[id]
+  })
+  bot.on('physicsTick', () => {
+    try {
+      for (const eff of effectTickStep(bot.entity?.effects, tracked)) bot.emit('entityEffectEnd', bot.entity, eff)
+    } catch {}
+  })
+}
 // 移动包 tick_end 兼容层（吸收 yzi1b/whale-craft src/minecraft/core.mjs
 // wrapMovementTickEnd，mineflayer #4189）：新版 Paper 按 tick 限制移动包数，
 // 收到 client_tick_end 才复位计数；mineflayer 不发这个包时，长任务寻路
@@ -3596,6 +3635,7 @@ function start() {
   installBreathReflex(bot) // 头入水持续按跳上浮，工具下潜氧气≤8 才抢
   installDoorWalk(bot) // 木门/栅栏门自动开门穿行、过后关上，锁门拉黑绕行
   trackDamageCause(bot) // 记录伤害来源，掉血/死亡事件带原因给模型
+  installEffectLifecycle(bot) // 效果时长递减+重生清空，防漏移除包时漂浮/疲劳永久挂身
   installPositionGuard(bot) // 坐标 NaN 就地修复，防击退污染后长任务冻结
   wrapMovementTickEnd(bot) // 移动包后补 tick_end，防新版服务端限流踢人
   installPacketGuard(bot) // play 阶段不可解析包跳过，防登录即掉线循环
