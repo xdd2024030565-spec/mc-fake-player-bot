@@ -1851,6 +1851,58 @@ function navSegmentVerdict(horizDist) { // 纯函数：'direct'|'segment'|'tooFa
   return horizDist > NAV_SEGMENT_TRIGGER + NAV_SEGMENT_STEP * NAV_SEGMENT_MAX ? 'tooFar' : 'segment'
 }
 // nav-segment-end
+// 挖前液体风险（吸收 firefly013/Tinycraft-Agent src/body/liquid_risk.ts 的
+// digLiquidRisk/liquidReachRisk：判定必须在动作前一刻按真实方块做，从身体格
+// 反向追踪液体来源——液体只能向下直落或水平扩散≤7格，反推只许向上（≤24格）
+// 和同层水平扩展）。旧逻辑 mine/dig_down 挖前不查液体：矿隔墙是岩浆池、头顶
+// 是水，挖开就灌到脚下，掉落物烧没、人烧死，长任务直接断，模型还不知道为啥。
+// 适配：岩浆只要能流到身体就跳过这块；水只在「挖开这块才会引水过来」时跳过
+// （路径经过被挖格），免得岸边/浅滩的矿全被误杀；已站在水里挖矿不拦水。
+// 挖脚下支撑时把坠落路径也算身体格（落点旁的岩浆同样致命）。
+// liquid-risk-begin
+function liquidDigRisk(getBlock, feet, target) { // 纯函数：返回 'lava'|'water'|null
+  const F = { x: Math.floor(feet.x), y: Math.floor(feet.y + 0.1), z: Math.floor(feet.z) }
+  const T = { x: Math.floor(target.x), y: Math.floor(target.y), z: Math.floor(target.z) }
+  const kindOf = b => !b ? null : b.name === 'lava' || b.name === 'flowing_lava' ? 'lava' : b.name === 'water' || b.name === 'flowing_water' ? 'water' : null
+  const passable = b => !!b && b.boundingBox === 'empty'
+  const inWater = kindOf(getBlock(F.x, F.y, F.z)) === 'water'
+  const body = [F, { x: F.x, y: F.y + 1, z: F.z }]
+  if (T.x === F.x && T.z === F.z && T.y === F.y - 1) { // 挖脚下支撑：坠落路径算身体格
+    for (let y = F.y - 1; y > F.y - 65; y--) {
+      const b = y === T.y ? null : getBlock(F.x, y, F.z)
+      if (y !== T.y && !passable(b) && !kindOf(b)) break // 落到实心支撑为止
+      body.push({ x: F.x, y, z: F.z })
+      if (kindOf(b)) break
+    }
+  }
+  let waterRisk = false
+  const seen = new Map() // key -> 最小水平预算消耗，防 BFS 爆炸
+  const queue = body.map(c => ({ ...c, h: 0, up: 0, via: false }))
+  while (queue.length) {
+    const c = queue.shift()
+    const key = c.x + ',' + c.y + ',' + c.z + ',' + (c.via ? 1 : 0)
+    if (seen.has(key) && seen.get(key) <= c.h) continue
+    seen.set(key, c.h)
+    if (seen.size > 6000) break // 预算上限：判定不完就按已查结果，不卡死手机
+    const isTarget = c.x === T.x && c.y === T.y && c.z === T.z
+    const b = isTarget ? null : getBlock(c.x, c.y, c.z)
+    const kind = kindOf(b)
+    if (kind === 'lava') return 'lava'
+    if (kind === 'water' && c.via && !inWater) waterRisk = true
+    if (!isTarget && !passable(b) && !kind) continue // 实心/未加载格液体过不来
+    if (c.via && body.some(cc => cc.x === c.x && cc.y === c.y && cc.z === c.z)) continue // 绕回身体格的假路径不算（岸边水误报）
+    const via = c.via || isTarget
+    if (c.up < 24) queue.push({ x: c.x, y: c.y + 1, z: c.z, h: 0, up: c.up + 1, via })
+    if (c.h < 7) for (const [dx, dz] of [[1,0],[-1,0],[0,1],[0,-1]])
+      queue.push({ x: c.x + dx, y: c.y, z: c.z + dz, h: c.h + 1, up: c.up, via })
+  }
+  return waterRisk ? 'water' : null
+}
+function digLiquidRisk(bot, target) {
+  if (!bot.entity) return null
+  return liquidDigRisk((x, y, z) => { try { return bot.blockAt(new Vec3(x, y, z)) } catch { return null } }, bot.entity.position, target)
+}
+// liquid-risk-end
 async function gotoNear(bot, pos, range, opts) {
   if (agentRunning) setStatus('寻路中')
   // 进展感知寻路（吸收 MC-CIV 的 thinkTimeout + 无进展放弃）：不可达/被堵目标
@@ -2160,7 +2212,7 @@ const tools = {
     // 失败黑名单（吸收 minecraft-agent-swarm 的 immobile-watchdog 教训：卡在同一
     // 目标上反复重试是最常见的长任务死法）：够不着/挖不动的方块记下来换下一个，
     // 不再对同一块不可达的矿每轮白等 20s 寻路超时、循环 count 次才返回。
-    const dead = new Set(); let fails = 0
+    const dead = new Set(); let fails = 0; let liquidSkips = 0
     const noWay = {}; let noWayStop = '' // 不可达连败早停（见 noWayFromHere）
     const keyOf = p => p.x + ',' + p.y + ',' + p.z
     const gen = bot._toolGen
@@ -2171,7 +2223,11 @@ const tools = {
       if (!spot) break
       await gotoNear(bot, spot, 3).catch(() => {})
       const block = bot.blockAt(spot)
-      if (block && bot.canDigBlock(block)) {
+      const liquid = block && bot.canDigBlock(block) ? digLiquidRisk(bot, spot) : null
+      if (liquid) { // 挖开会引岩浆/水到身上：跳过这块换下一块，不拿命换矿
+        dead.add(keyOf(spot)); liquidSkips++; fails++; i--
+        log('[挖掘] 跳过 ' + spot.x + ',' + spot.y + ',' + spot.z + ' 的 ' + a.block + '：挖开会引' + (liquid === 'lava' ? '岩浆' : '水') + '到身上')
+      } else if (block && bot.canDigBlock(block)) {
         try {
           await equipBestTool(bot, block); await bot.dig(block)
           // 挖后回读：领地保护会回滚方块（2027-01-01 rempolon 实测同一块
@@ -2200,8 +2256,9 @@ const tools = {
         if (noWayFromHere(noWay, bot.entity.position, done)) { noWayStop = noWayText(a.block, noWay, bot.entity.position); break }
       }
     }
-    if (!done) throw new Error(noWayStop || ('附近48格内没找到可挖的 ' + a.block + (dead.size ? '（试了 ' + dead.size + ' 处都够不着/挖不动，可能被堵或在悬崖/水下，换个位置再试）' : '')))
-    return '挖了 ' + done + ' 个 ' + a.block + (noWayStop ? '；' + noWayStop : (done < count && dead.size ? '（另有 ' + dead.size + ' 处够不着已跳过）' : ''))
+    const liquidNote = liquidSkips ? '（另跳过 ' + liquidSkips + ' 处挖开会引岩浆/水的，别硬挖那几块，换位置/先堵液体再说）' : ''
+    if (!done) throw new Error(noWayStop || ('附近48格内没找到可挖的 ' + a.block + (dead.size ? '（试了 ' + dead.size + ' 处都够不着/挖不动，可能被堵或在悬崖/水下，换个位置再试）' : '') + liquidNote))
+    return '挖了 ' + done + ' 个 ' + a.block + liquidNote + (noWayStop ? '；' + noWayStop : (done < count && dead.size ? '（另有 ' + dead.size + ' 处够不着已跳过）' : ''))
   },
   async collect_items(bot) {
     // 同 mine 的失败黑名单：够不着的掉落物（坑里/水下/墙后）只试一次就跳过，
@@ -2529,6 +2586,12 @@ const tools = {
       if (toolCancelled(bot, gen)) throw new Error('已取消（喊停/超时/世界事件），停止下挖，已挖 ' + dug + ' 格')
       const below = bot.blockAt(bot.entity.position.offset(0, -1, 0))
       if (!below || below.name === 'air' || /lava|water/.test(below.name)) break
+      const liquid = digLiquidRisk(bot, below.position) // 脚下这块隔着岩浆/水或落点旁有岩浆：停，别挖穿
+      if (liquid) {
+        const msg = '再往下挖会引' + (liquid === 'lava' ? '岩浆' : '水') + '进来/落进' + (liquid === 'lava' ? '岩浆' : '水') + '里，已停在 y=' + Math.floor(bot.entity.position.y) + '；换个位置下挖或先堵住液体，不要原地重试 dig_down'
+        if (!dug) throw new Error(msg)
+        return '向下挖了 ' + dug + ' 格后停下：' + msg
+      }
       if (bot.canDigBlock(below)) { await equipBestTool(bot, below); await bot.dig(below); dug++ }
       await new Promise(r => setTimeout(r, 400))
     }
