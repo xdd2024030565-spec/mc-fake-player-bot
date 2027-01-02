@@ -2024,6 +2024,21 @@ async function gotoNear(bot, pos, range, opts) {
     await new Promise(res => setTimeout(res, 300))
   }
 }
+// 收获守卫（吸收 BrendanH18/minecraft-autopilot src/collect-recovery.js 的
+// TOOL_LOSS 处理：没有能用的镐就停下收集并明说，不硬挖）：旧 mine 只看
+// canDigBlock，镐碎了/等级不够（木镐挖铁矿、石镐挖钻石）照样把矿挖掉，
+// 方块没了却不出掉落物，还计入 done 假报进度，模型只看到背包没涨。
+// 现在挖前查 harvestTools：空手和背包里任何工具都收获不了就停批，
+// 矿留着，先合成更高级的镐再回来挖；判定抛错时放行，不误拦正常挖掘。
+// harvest-guard-begin
+function canHarvestWith(block, itemTypes) { // 纯函数
+  try {
+    if (!block || !block.harvestTools) return true // 空手可收获
+    if (typeof block.canHarvest === 'function' && block.canHarvest(null)) return true
+    return (itemTypes || []).some(t => block.harvestTools[t])
+  } catch { return true }
+}
+// harvest-guard-end
 async function equipBestTool(bot, block) {
   let best = null, bestTime = Infinity
   for (const it of bot.inventory.items()) {
@@ -2212,7 +2227,7 @@ const tools = {
     // 失败黑名单（吸收 minecraft-agent-swarm 的 immobile-watchdog 教训：卡在同一
     // 目标上反复重试是最常见的长任务死法）：够不着/挖不动的方块记下来换下一个，
     // 不再对同一块不可达的矿每轮白等 20s 寻路超时、循环 count 次才返回。
-    const dead = new Set(); let fails = 0; let liquidSkips = 0
+    const dead = new Set(); let fails = 0; let liquidSkips = 0; let harvestStop = ''
     const noWay = {}; let noWayStop = '' // 不可达连败早停（见 noWayFromHere）
     const keyOf = p => p.x + ',' + p.y + ',' + p.z
     const gen = bot._toolGen
@@ -2224,7 +2239,10 @@ const tools = {
       await gotoNear(bot, spot, 3).catch(() => {})
       const block = bot.blockAt(spot)
       const liquid = block && bot.canDigBlock(block) ? digLiquidRisk(bot, spot) : null
-      if (liquid) { // 挖开会引岩浆/水到身上：跳过这块换下一块，不拿命换矿
+      if (block && bot.canDigBlock(block) && !canHarvestWith(block, bot.inventory.items().map(it => it.type))) {
+        harvestStop = '停在 ' + spot.x + ',' + spot.y + ',' + spot.z + ' 的 ' + block.name + ' 前：当前工具等级不够/镐已碎，硬挖只会把矿挖没不出掉落物，已留着没挖；先合成更高级的镐（铁矿要石镐以上、钻石/金矿要铁镐以上、黑曜石要钻石镐）再回来挖'
+        break
+      } else if (liquid) { // 挖开会引岩浆/水到身上：跳过这块换下一块，不拿命换矿
         dead.add(keyOf(spot)); liquidSkips++; fails++; i--
         log('[挖掘] 跳过 ' + spot.x + ',' + spot.y + ',' + spot.z + ' 的 ' + a.block + '：挖开会引' + (liquid === 'lava' ? '岩浆' : '水') + '到身上')
       } else if (block && bot.canDigBlock(block)) {
@@ -2257,8 +2275,8 @@ const tools = {
       }
     }
     const liquidNote = liquidSkips ? '（另跳过 ' + liquidSkips + ' 处挖开会引岩浆/水的，别硬挖那几块，换位置/先堵液体再说）' : ''
-    if (!done) throw new Error(noWayStop || ('附近48格内没找到可挖的 ' + a.block + (dead.size ? '（试了 ' + dead.size + ' 处都够不着/挖不动，可能被堵或在悬崖/水下，换个位置再试）' : '') + liquidNote))
-    return '挖了 ' + done + ' 个 ' + a.block + liquidNote + (noWayStop ? '；' + noWayStop : (done < count && dead.size ? '（另有 ' + dead.size + ' 处够不着已跳过）' : ''))
+    if (!done) throw new Error(harvestStop || noWayStop || ('附近48格内没找到可挖的 ' + a.block + (dead.size ? '（试了 ' + dead.size + ' 处都够不着/挖不动，可能被堵或在悬崖/水下，换个位置再试）' : '') + liquidNote))
+    return '挖了 ' + done + ' 个 ' + a.block + liquidNote + (harvestStop ? '；' + harvestStop : noWayStop ? '；' + noWayStop : (done < count && dead.size ? '（另有 ' + dead.size + ' 处够不着已跳过）' : ''))
   },
   async collect_items(bot) {
     // 同 mine 的失败黑名单：够不着的掉落物（坑里/水下/墙后）只试一次就跳过，
