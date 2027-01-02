@@ -3169,6 +3169,27 @@ function recordEpisodeOutcome(tool, args, ok, ctx, msg, now = Date.now()) {
   }
   episodeFails.set(key, { count: sameCtx ? prev.count + 1 : 1, ...ctx, expiresAt: now + EPISODE_FAIL_TTL_MS, msg: String(msg || '').slice(0, 100) })
 }
+// 失败记忆确定性换位补救（吸收 Gw3nhael51/ollaCraft recovery.js
+// buildRemedyDecision：同招同地失败被拒时不耗模型轮次、不用模型决策，
+// 确定性先走开换个位置，情境解除后同招可在新位置重试；只有多地都失败
+// 才交回模型）：旧逻辑拒绝后只发提示让模型自己想办法走开，模型常原样
+// 重发同一招，拒绝满 3 次直接停任务——长任务死在「拒绝→重发→停下」，
+// 明明换个位置就能成。现在位置相关工具（挖/走/捡/交互/放置/下挖/探索）
+// 首次被拒时系统自动 move_away 12 格（走满 6 格情境自动解除），不计
+// 拒绝次数；同一招 10 分钟内只自动换位一次，换位失败/没走开仍走旧
+// 拒绝计数停下。末地（虚空乱走致命）、残血、水中不自动换位；
+// craft/smelt 等非位置失败（缺材料）换位没用，不触发。
+// remedy-begin
+const REMEDY_TOOLS = new Set(['mine', 'goto', 'collect_items', 'interact_block', 'place_block', 'dig_down', 'explore'])
+function episodeRemedyVerdict(s) { // 纯函数：是否自动换位
+  if (!s || !REMEDY_TOOLS.has(s.tool)) return false
+  if (/end/.test(String(s.dim || ''))) return false
+  if (!(s.hp > 6) || s.inWater) return false
+  if (s.now - (s.lastRemedyAt || 0) < 600000) return false
+  return true
+}
+// remedy-end
+const episodeRemedies = new Map() // key -> 上次自动换位时间，防同一招反复自动走开空转
 
 // 失败尝试账本（吸收 conlanmayberry/MC-Civ-Sim src/agent/setbacks.ts）：
 // episodeFails 只在同情境失败>=2 后派发前拒绝，模型事先看不见；且历史只带
@@ -3209,7 +3230,7 @@ async function agentLoop(bot, from, text) {
   const token = taskToken
   agentRunning = true
   const taskLike = /续跑|去|来|挖|砍|做|点|开|关|发|送|给|找|打|吃|睡|放|建|合成|收集|杀|tp|传送|跟|停|查|报告|设置|使用|记住|忘掉/.test(text)
-  if (!text.startsWith('[续跑]')) { if (taskLike) { currentTask = text; selfResumeCount = 0; aiResumeCount = 0; taskCheckpoint = null; episodeFails.clear(); setbacks.clear() } } // 新任务清失败记忆，续跑保留（见 EpisodeMemory/setbacks）
+  if (!text.startsWith('[续跑]')) { if (taskLike) { currentTask = text; selfResumeCount = 0; aiResumeCount = 0; taskCheckpoint = null; episodeFails.clear(); episodeRemedies.clear(); setbacks.clear() } } // 新任务清失败记忆，续跑保留（见 EpisodeMemory/setbacks）
   else if (!currentTask && taskCheckpoint) currentTask = taskCheckpoint.task
   history.push({ role: 'user', content: from + ' 说：' + text })
   try {
@@ -3359,6 +3380,22 @@ async function agentLoop(bot, from, text) {
       if (!STALE_EXEMPT.has(out.tool) && !isPollingTool(out.tool)) {
         const epEntry = episodeFails.get(episodeKey(out.tool, out.args))
         if (episodeBlocked(epEntry, episodeContext(bot))) {
+          // 确定性换位补救（见 episodeRemedyVerdict）：首次被拒先自动走开，
+          // 走满 6 格情境解除、模型可在新位置重试同招，不耗拒绝次数
+          const epKey = episodeKey(out.tool, out.args)
+          if (episodeRemedyVerdict({ tool: out.tool, dim: epEntry.dim, hp: bot.health, inWater: !!(bot.entity && bot.entity.isInWater), now: Date.now(), lastRemedyAt: episodeRemedies.get(epKey) || 0 })) {
+            episodeRemedies.set(epKey, Date.now())
+            if (episodeRemedies.size > 64) episodeRemedies.delete(episodeRemedies.keys().next().value)
+            log('[系统] 失败记忆换位补救：' + out.tool + ' 同地连败 ' + epEntry.count + ' 次，自动走开 12 格换位置再试')
+            await runToolWithWatchdog(bot, 'move_away', () => tools.move_away(bot, { distance: 12 }), { distance: 12 }, 60000).catch(e => log('[系统] 换位补救没走成：' + e.message))
+            if (token !== taskToken) { log('[AI] 任务被中断'); setStatus(''); return }
+            const ctxAfter = episodeContext(bot)
+            if (ctxAfter && !episodeBlocked(epEntry, ctxAfter)) {
+              history.push({ role: 'user', content: '[系统] ' + out.tool + ' 在原位置已失败 ' + epEntry.count + ' 次（' + epEntry.msg + '），系统已自动带你走开换了位置，限制解除。看最新感知，在新位置重试原步骤或换目标，别走回原地原样重试。' })
+              continue
+            }
+            log('[系统] 换位补救没走开 6 格，按拒绝计数处理')
+          }
           episodeRefusals++
           log('[系统] 失败记忆拒绝执行 ' + out.tool + '（同情境已失败 ' + epEntry.count + ' 次，第 ' + episodeRefusals + ' 次拒绝）')
           if (episodeRefusals >= 3) {
