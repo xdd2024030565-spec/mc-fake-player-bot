@@ -849,6 +849,28 @@ function emergencyHealthReason(prev, hp, currentTool, toolRunning, now = Date.no
   if (hp <= 4 && hp < prev) return '残血还在掉（' + Math.round(prev) + '→' + Math.round(hp) + '），先吃/逃/脱离伤害源再继续原任务'
   return ''
 }
+// 受击战斗反射（吸收 clowdertech/llm-mc-player 的 Reflexes Combat：掉血先
+// 分清环境伤害还是被怪打，再按血量/敌数确定性决定反击还是逃，不等模型）：
+// 旧逻辑长工具中被僵尸/骷髅小额连打（单下<8、血>6）没人管，mine 照挖、
+// 生存反射要等步间且只躲苦力怕，血被磨到紧急线才打断。现在被生物/投射物
+// 打中就判定：血<12 或 16 格内敌>=3 或最近是苦力怕→逃；血>=12 且单挑近身
+// →反击；健康时单个远处弓手不放弃任务（大掉血/紧急守卫仍兜底）。环境
+// 伤害（岩浆/溺水/摔落等）不触发，伤害类型未知时只认贴身敌对生物，
+// 防把摔落误判成被打。正在吃/逃/反击本身豁免，20 秒冷却防连环打断。
+// combat-begin
+const HOSTILE_DAMAGE = new Set(['mob_attack', 'player_attack', 'arrow', 'trident', 'thrown', 'sonic_boom', 'sting'])
+function combatReflexVerdict(s) { // 纯函数：返回 ''|'counter'|'flee'
+  if (!s || !(s.drop >= 1) || !(s.hp > 0) || !(s.hostiles > 0)) return ''
+  if (s.currentTool === 'eat' || s.currentTool === 'flee' || s.currentTool === 'attack_nearest') return ''
+  if (s.now - (s.lastAt || 0) <= 20000) return ''
+  if (s.type ? !HOSTILE_DAMAGE.has(s.type) : !(s.nearestDist <= 5)) return ''
+  if (s.nearestName === 'creeper') return 'flee'
+  if (s.hp < 12 || s.hostiles >= 3) return 'flee'
+  if (s.nearestDist <= 6) return 'counter'
+  return ''
+}
+// combat-end
+let lastCombatReflexAt = 0
 // 世界事件收件箱（吸收 wenwen3568/dsh-minecraft-bot src/watchdog.mjs+wait.mjs：
 // 运行中不硬打断模型、事件在下一步边界注入；但等待/长工具不能堵住它等的事）：
 // 旧逻辑死亡/被传送/大掉血发生在长工具（mine 可达15分钟）期间时，agent 循环
@@ -2843,6 +2865,16 @@ async function survivalReflex(bot) {
     if (!bot.entity) return ''
     const fire = currentFireReason(bot)
     if (fire) { log('[自主] ' + fire + '，先灭火逃生'); bot._fireEscapeAt = Date.now(); const r = await runReflexTool(bot, 'flee', () => escapeFire(bot)).catch(() => ''); return fire + '，' + (r || '已尝试脱离火源') + '，先确认血量再继续，' }
+    const combat = bot._combatReflex // 受击战斗反射待执行（见 combatReflexVerdict）：30 秒内且敌还在附近才执行，过期清掉不误动
+    if (combat) {
+      bot._combatReflex = null
+      if (Date.now() - combat.at < 30000 && nearestHostile(bot, 16)) {
+        const act = combat.action === 'counter' ? 'attack_nearest' : 'flee'
+        log('[自主] 战斗反射：' + (combat.action === 'counter' ? '反击' : '逃跑') + '（被 ' + (combat.name || '敌对生物') + ' 攻击）')
+        const r = await runReflexTool(bot, act, () => tools[act](bot)).catch(() => '')
+        if (r) return '被攻击已' + (combat.action === 'counter' ? '反击' : '逃开') + '（' + r + '），先确认血量和周围再继续，'
+      }
+    }
     const creeper = Object.values(bot.entities).find(e => e && e.name === 'creeper' && e.position && e.position.distanceTo(bot.entity.position) <= 6)
     if (creeper) { log('[自主] 苦力怕贴近，退开不近战'); const fr = await runReflexTool(bot, 'flee', () => tools.flee(bot)).catch(() => ''); return fr ? '苦力怕贴近已退开，' : '' }
     if ((bot.health <= 6 && bot.food < 18) || bot.food <= 6) {
@@ -3785,6 +3817,21 @@ function start() {
     if (emergency) {
       lastHealthInterruptAt = now
       interruptForWorldEvent(bot, 'damage', emergency + recentDamageText(bot._lastDamage, now))
+      return
+    }
+    // 受击战斗反射（见 combatReflexVerdict）：任务中被怪打不再硬扛长工具，
+    // 作废当前工具、挂待执行反射，下一步生存反射先反击/逃再让模型续任务；
+    // 空闲时自主 tick 已有反击/逃跑，不重复挂。
+    if (agentRunning && bot.entity) {
+      const foes = Object.values(bot.entities).filter(e => e && e.position && HOSTILES.has(e.name) && e.position.distanceTo(bot.entity.position) <= 16)
+        .sort((a, b) => a.position.distanceTo(bot.entity.position) - b.position.distanceTo(bot.entity.position))
+      const near = foes[0]
+      const verdict = combatReflexVerdict({ hp, drop, type: bot._lastDamage && now - bot._lastDamage.at < 3000 ? bot._lastDamage.type : null, hostiles: foes.length, nearestDist: near ? near.position.distanceTo(bot.entity.position) : 99, nearestName: near ? near.name : '', currentTool: bot._currentTool || '', now, lastAt: lastCombatReflexAt })
+      if (verdict) {
+        lastCombatReflexAt = now
+        bot._combatReflex = { action: verdict, at: now, name: (bot._lastDamage && bot._lastDamage.by) || (near && near.name) || '' }
+        interruptForWorldEvent(bot, 'damage', '被' + (bot._combatReflex.name || '敌对生物') + '攻击，血量 ' + Math.round(prev) + '→' + Math.round(hp) + '，已触发战斗反射先' + (verdict === 'counter' ? '反击' : '逃跑') + '，处理完再继续原任务')
+      }
     }
   })
   bot.on('death', () => {
