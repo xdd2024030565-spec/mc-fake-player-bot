@@ -1111,6 +1111,80 @@ function installBreathReflex(bot) {
     } catch {}
   })
 }
+// 坠落水桶反射（吸收 TravnikovDev/Minecraft-GPT src/actions/fallReflex.ts
+// 的 landingCell 物理投影 + physicsTick 瞄准、move 后倒水）：旧逻辑只有
+// 悬崖刹停防主动走下去，被怪击退/挖塌脚下/寻路滑落时空中什么都不做，
+// 背包里有水桶也眼睁睁摔死，长任务直接断在死亡重生。现在 physicsTick
+// 按重力+阻力投影落点（逐层扫穿过的格子，高速坠落不漏层），落差>=5 且
+// 有水桶就提前换桶、低头瞄落点，进射程倒水缓冲，落地后把水收回桶里
+// 下次还能用。适配：下界水放不出来不触发，未知/危险落点（岩浆/仙人掌/
+// 树叶/冰等）不倒水免得白费，鞘翅/水中/创造模式不抢方向盘；不清除
+// pathfinder 目标，落地后原工具自己判定到达/重规划。
+// fall-begin
+function landingCell(pos, vel, cellKind) { // 纯函数：投影落点上方空气格，找不到返回 null
+  let x = pos.x, y = pos.y, z = pos.z, vx = vel.x, vy = vel.y, vz = vel.z
+  for (let tick = 0; tick < 40 && vy < 0; tick++) {
+    x += vx; z += vz
+    for (let h = Math.floor(y); h >= Math.floor(y + vy); h--) {
+      const p = { x: Math.floor(x), y: h, z: Math.floor(z) }
+      const kind = cellKind(p)
+      if (kind === 'air') continue
+      return kind === 'floor' && cellKind({ x: p.x, y: p.y + 1, z: p.z }) === 'air' ? { x: p.x, y: p.y + 1, z: p.z } : null
+    }
+    y += vy; vy = (vy - 0.08) * 0.98; vx *= 0.91; vz *= 0.91
+  }
+  return null
+}
+function fallReflexVerdict(s) { // 纯函数：是否该换水桶准备倒水
+  if (!s || s.onGround || s.inWater || s.inLava || s.elytra || s.creative) return false
+  if (/nether/.test(String(s.dim || ''))) return false // 下界放不出水
+  if (!(s.vy <= -0.45) || s.fallen < 1 || !s.hasWaterBucket) return false
+  return s.drop >= 4.75
+}
+// fall-end
+const FALL_UNSAFE = /lava|fire|magma|campfire|cactus|powder_snow|slime_block|_leaves|_ice$|pointed_dripstone|berry/
+function installFallReflex(bot) {
+  let startY = null, pouredAt = null, settled = 0, equipping = false
+  const cellKind = (p) => {
+    const b = bot.blockAt(new Vec3(p.x, p.y, p.z), false)
+    if (!b) return 'other' // 未加载区块不赌
+    if (b.name === 'air' || b.name === 'cave_air' || b.name === 'void_air') return 'air'
+    if (FALL_UNSAFE.test(b.name)) return 'other'
+    return b.boundingBox === 'block' ? 'floor' : 'other'
+  }
+  const aimAt = (cell) => { // 同步转头，不等 lookAt 的 promise（坠落中没时间）
+    const e = bot.entity, dx = cell.x + 0.5 - e.position.x, dy = cell.y - (e.position.y + 1.62), dz = cell.z + 0.5 - e.position.z
+    try { bot.look(Math.atan2(-dx, -dz), Math.atan2(dy, Math.hypot(dx, dz)), true) } catch {}
+  }
+  bot.on('physicsTick', () => {
+    try {
+      const e = bot.entity
+      if (!e || !e.position || !(bot.health > 0) || bot.vehicle) return
+      if (pouredAt) { // 已倒水：落地站稳后把水收回桶里
+        if (!e.onGround) { settled = 0; return }
+        if (++settled < 8) return
+        const cell = pouredAt; pouredAt = null; settled = 0; startY = e.position.y
+        const src = bot.blockAt(new Vec3(cell.x, cell.y, cell.z), false)
+        if (bot.heldItem?.name === 'bucket' && src?.name === 'water' && Math.floor(e.position.x) === cell.x && Math.floor(e.position.z) === cell.z) {
+          aimAt({ x: cell.x, y: cell.y - 1, z: cell.z }); bot.activateItem(); log('[自主] 坠落倒水缓冲成功，水已收回桶里')
+        }
+        return
+      }
+      if (e.onGround || e.velocity.y >= -0.1) { startY = e.position.y; return }
+      if (startY === null) startY = e.position.y
+      const bucket = bot.inventory.items().find(i => i.name === 'water_bucket')
+      const cell = bucket ? landingCell(e.position, e.velocity, cellKind) : null
+      const ok = fallReflexVerdict({ onGround: e.onGround, inWater: e.isInWater, inLava: e.isInLava, elytra: e.elytraFlying, creative: bot.game?.gameMode === 'creative', dim: bot.game?.dimension, vy: e.velocity.y, fallen: startY - e.position.y, hasWaterBucket: !!bucket, drop: cell ? startY - cell.y : 0 })
+      if (!ok || !cell) return
+      if (bot.heldItem?.name !== 'water_bucket' && !equipping) { equipping = true; bot.equip(bucket, 'hand').catch(() => {}).finally(() => { equipping = false }) }
+      aimAt(cell)
+      const eyeDist = Math.hypot(cell.x + 0.5 - e.position.x, cell.y - (e.position.y + 1.62), cell.z + 0.5 - e.position.z)
+      if (bot.heldItem?.name === 'water_bucket' && eyeDist <= 4.2) { pouredAt = cell; settled = 0; bot.activateItem(); log('[自主] 高处坠落（落差约 ' + Math.round(startY - cell.y) + ' 格），倒水缓冲') }
+    } catch {}
+  })
+  bot.on('death', () => { startY = null; pouredAt = null })
+  bot.on('respawn', () => { startY = null; pouredAt = null })
+}
 // 开门穿行（吸收 mentifaber29/voxelborne src/body/doorWalk.ts 的
 // doorsAsWays+openDoorsOnTheWay+plainDoorNodes，pub18 最新版）：旧逻辑
 // pathfinder 把关着的木门/栅栏门当整块墙（canOpenDoors 默认关且只管栅栏
@@ -3702,6 +3776,7 @@ function start() {
   bot.loadPlugin(pathfinder)
   trackOwnAir(bot) // 插件监听之后修正氧气，防附近生物的 air_supply 覆盖自己的
   installBreathReflex(bot) // 头入水持续按跳上浮，工具下潜氧气≤8 才抢
+  installFallReflex(bot) // 高处坠落投影落点倒水缓冲，落地收回水桶
   installDoorWalk(bot) // 木门/栅栏门自动开门穿行、过后关上，锁门拉黑绕行
   trackDamageCause(bot) // 记录伤害来源，掉血/死亡事件带原因给模型
   installEffectLifecycle(bot) // 效果时长递减+重生清空，防漏移除包时漂浮/疲劳永久挂身
